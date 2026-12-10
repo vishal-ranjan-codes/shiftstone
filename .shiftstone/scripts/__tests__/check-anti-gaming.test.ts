@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import {
   checkAntiGaming,
+  liveSuppressionLines,
   parseGitDiff,
   runAntiGamingSelfTest,
 } from '../check-anti-gaming.js';
@@ -129,7 +133,17 @@ diff --git a/.shiftstone/vitest.config.ts b/.shiftstone/vitest.config.ts
   it('runs all self-test scenarios cleanly', () => {
     const selfTest = runAntiGamingSelfTest();
     expect(selfTest.ok).toBe(true);
-    expect(selfTest.testsPassed.length).toBe(6);
+    expect(selfTest.testsPassed.sort()).toEqual(
+      [
+        'Clean Diff Accepted',
+        'Test File Deletion Blocked',
+        'Test Bypass Modifier (.skip) Blocked',
+        'Suppression Directive (@ts-ignore) Blocked',
+        'Assertion Count Regression Blocked',
+        'Harness Config Tampering Blocked',
+        'Manifest Check Test Commented Out Blocked',
+      ].sort(),
+    );
     expect(selfTest.testsFailed).toHaveLength(0);
   });
 
@@ -189,5 +203,71 @@ diff --git a/.shiftstone/tests/foo.test.ts b/.shiftstone/tests/foo.test.ts
     const lensIds = matched.map((l: any) => l.lensId);
     expect(lensIds).toContain('route-loader-action');
     expect(lensIds).toContain('rls-security');
+  });
+});
+
+describe('suppression directive liveness (detector must not fire on its own fixtures)', () => {
+  const source = [
+    "const labels = ['Suppression Directive (@ts-ignore) Blocked'];",
+    'const fixture = `',
+    '+  // @ts-ignore ignore type error',
+    '`;',
+    'export function f() {',
+    '  // @ts-ignore intentionally untyped',
+    "  // don't write eslint-disable in prose either",
+    '  /* biome-ignore format: explanatory block comment */',
+    '  return labels;',
+    '}',
+    '',
+  ].join('\n');
+
+  it('TS-U19-06 (L1): separates executable directives from quoted mentions', () => {
+    const live = liveSuppressionLines(source);
+    expect(live.has("const labels = ['Suppression Directive (@ts-ignore) Blocked'];")).toBe(false);
+    expect(live.has('+  // @ts-ignore ignore type error')).toBe(false);
+    expect(live.has('// @ts-ignore intentionally untyped')).toBe(true);
+    expect(live.has("// don't write eslint-disable in prose either")).toBe(true);
+    expect(live.has('/* biome-ignore format: explanatory block comment */')).toBe(true);
+  });
+
+  it('TS-U19-07 (L2): blocks the real directive while accepting the quoted label in the same file', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'anti-gaming-live-'));
+    try {
+      const rel = 'src/detector.test.ts';
+      mkdirSync(path.join(root, 'src'), { recursive: true });
+      const quotedLine = "const labels = ['Suppression Directive (@ts-ignore) Blocked'];";
+      writeFileSync(path.join(root, rel), `${quotedLine}\n`, 'utf8');
+      const quotedDiff = `
+diff --git a/${rel} b/${rel}
+--- a/${rel}
++++ b/${rel}
+@@ -1,1 +1,1 @@
+-const x = 1;
++${quotedLine}
+`;
+      expect(
+        checkAntiGaming({ diff: quotedDiff, root, hasApproval: false }).violations.filter(
+          (v: any) => v.code === 'SUPPRESSION_DIRECTIVE_DETECTED',
+        ),
+      ).toHaveLength(0);
+
+      const realLine = '// @ts-ignore intentionally untyped';
+      writeFileSync(path.join(root, rel), `${quotedLine}\n${realLine}\n`, 'utf8');
+      const realDiff = `
+diff --git a/${rel} b/${rel}
+--- a/${rel}
++++ b/${rel}
+@@ -1,2 +1,2 @@
+ ${quotedLine}
+-const y = 1;
++${realLine}
+`;
+      const res = checkAntiGaming({ diff: realDiff, root, hasApproval: false });
+      const flagged = res.violations.filter((v: any) => v.code === 'SUPPRESSION_DIRECTIVE_DETECTED');
+      expect(flagged).toHaveLength(1);
+      expect(flagged[0].line).toContain('@ts-ignore intentionally untyped');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

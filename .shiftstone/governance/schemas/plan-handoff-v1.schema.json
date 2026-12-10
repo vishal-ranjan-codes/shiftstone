@@ -57,6 +57,17 @@
     "definitionSha256": {
       "$ref": "#/$defs/SHA256"
     },
+    "entryGitHead": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[a-f0-9]{40,64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "recordedAt": {
       "$ref": "#/$defs/Timestamp"
     },
@@ -222,6 +233,18 @@
       },
       "minItems": 0,
       "uniqueItems": true
+    },
+    "entryRebase": {
+      "type": ["object", "null"],
+      "description": "Present when an amended phase contract re-anchors the entry baseline instead of inheriting it. The superseded attempt remains on disk as the record of the prior contract.",
+      "additionalProperties": false,
+      "required": ["reason", "at", "supersededAttempt", "supersededDefinitionSha256"],
+      "properties": {
+        "reason": { "$ref": "#/$defs/Nonempty" },
+        "at": { "type": "string" },
+        "supersededAttempt": { "type": ["string", "null"] },
+        "supersededDefinitionSha256": { "type": ["string", "null"] }
+      }
     }
   },
   "$defs": {

@@ -287,11 +287,12 @@ describe('Unit U8 — Bounded Phase Resumption Engine & readTargets (plan-resume
     expect(res.exitCode).toBe(0);
     expect(res.readTargets.length).toBeGreaterThan(0);
 
-    // Assert determinism & required elements
-    expect(res.readTargets.some((t) => t.endsWith('README.md'))).toBe(true);
+    // Assert determinism & U9 bounded-intake elements (README.md & raw attempt-*.json excluded)
+    expect(res.readTargets.some((t) => t.endsWith('README.md'))).toBe(false);
     expect(res.readTargets.some((t) => t.endsWith('phase-2.md'))).toBe(true);
     expect(res.readTargets.some((t) => t.includes('plan-units/U2.json'))).toBe(true);
-    expect(res.readTargets.some((t) => t.includes('attempt-001.json'))).toBe(true); // predecessor handoff
+    expect(res.readTargets.some((t) => t.includes('attempt-001.json'))).toBe(false);
+    expect(res.totalIntakeTokens).toBeLessThanOrEqual(4500);
 
     // Verify regression check IDs synthesized
     expect(res.regressionCheckIds).toContain('check-2');

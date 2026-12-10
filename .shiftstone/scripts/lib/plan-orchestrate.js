@@ -4,9 +4,78 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { normalizeSuite } from './plan-schema.js';
-import { verifyCheck } from './plan-execution.js';
+import { verifyCheck, verifyPhaseChecks, verifyPhaseChecksSync } from './plan-execution.js';
 
-export function createVerificationDispatcher(root, suite, manifest) {
+/**
+ * Outcome reported by a phase dispatcher for one attempt.
+ * @typedef {Object} PhaseDispatchResult
+ * @property {string} phaseId
+ * @property {number} exitCode
+ * @property {string} status                 `'success'`, `'blocked'`, or any other terminal state.
+ * @property {string} [error]                Explanation accompanying a non-success outcome.
+ * @property {string} [diffHash]             Content identity of the attempt, used for stagnation detection.
+ */
+
+/**
+ * Runs one phase attempt and reports its terminal outcome.
+ * @typedef {(phaseId: string, context?: { mode: string, suite: string }) => (PhaseDispatchResult|Promise<PhaseDispatchResult>)} PhaseDispatcher
+ */
+
+/**
+ * Options accepted by `runOrchestrate`. The `plan.js orchestrate` verb forwards its
+ * full parsed option bag, so unrelated CLI flags may appear here.
+ * @typedef {Object} OrchestrateOptions
+ * @property {string} [phase]                     Restrict the run to a single declared phase.
+ * @property {PhaseDispatcher} [dispatcher]       Overrides the default verification dispatcher.
+ * @property {any} [governor]                       Prebuilt governor instance (test seam).
+ * @property {number} [maxRetries]                Attempts per phase before the circuit breaker trips.
+ * @property {boolean} [parallelCheckers]         Run each phase's checks through the concurrent batch verifier.
+ */
+
+/**
+ * Aggregated per-phase outcome inside the governor summary.
+ * @typedef {Object} GovernorPhaseOutcome
+ * @property {string} phaseId
+ * @property {string} status                 `'success'`, `'blocked'`, `'stalled'`, or `'failed'`.
+ * @property {number} exitCode
+ * @property {number} turns                  Attempts consumed by the phase.
+ * @property {string} [error]
+ */
+
+/**
+ * Roll-up returned by `PlanGovernorJs.run()`.
+ * @typedef {Object} GovernorSummary
+ * @property {string} suiteId
+ * @property {string} status
+ * @property {string} terminalState
+ * @property {string[]} executedPhases       Phase IDs in DAG execution order.
+ * @property {Record<string, GovernorPhaseOutcome>} phaseResults
+ */
+
+/**
+ * Terminal result of an orchestration run.
+ * @typedef {Object} OrchestrationResult
+ * @property {boolean} success                    True only when `exitCode` is 0.
+ * @property {string} status                      Governor status (`completed`, `blocked`, `failed`, ...).
+ * @property {number} exitCode                    0 success, 1 failure, 2 blocked.
+ * @property {string} [error]                     Set when the run aborted before a governor summary existed.
+ * @property {string} [terminalState]
+ * @property {GovernorSummary} [summary]          Raw governor summary; absent on setup failures.
+ * @property {string} [summaryTable]              Markdown phase/status/turns/exit-code table.
+ */
+
+/**
+ * Builds the default dispatcher. One phase attempt runs that phase's automated checks through
+ * the same batch verification path as `plan.js verify`, so orchestrate gets receipts,
+ * anti-gaming and snapshot digests instead of a bare per-check loop. `parallel` is the
+ * `--parallel-checkers` rung; a phase can opt out with `parallelChecks: false`.
+ * @param {string} root
+ * @param {string} suite
+ * @param {{ phases?: Array<{ phaseId: string, checks?: any[], parallelChecks?: boolean }> }} manifest
+ * @param {{ parallel?: boolean }} [options]
+ * @returns {(phaseId: string) => Promise<PhaseDispatchResult>}
+ */
+export function createVerificationDispatcher(root, suite, manifest, options = {}) {
   const normSuite = normalizeSuite(root, suite);
   return async (phaseId) => {
     const phase = (manifest.phases || []).find((p) => p.phaseId === phaseId);
@@ -17,37 +86,54 @@ export function createVerificationDispatcher(root, suite, manifest) {
     if (checks.length === 0) {
       return { phaseId, exitCode: 0, status: 'success' };
     }
-    for (const check of checks) {
-      if (check.kind !== 'automated') continue;
-      try {
-        const res = verifyCheck(root, normSuite, phaseId, check.id);
-        if (!res.success || res.checkResult?.result !== 'passed') {
-          return {
-            phaseId,
-            exitCode: 2,
-            status: 'blocked',
-            error: `Check ${check.id} failed: ${res.checkResult?.reason || res.error || 'Verification check unmet'}`,
-          };
-        }
-      } catch (err) {
-        return {
-          phaseId,
-          exitCode: 2,
-          status: 'blocked',
-          error: `Check ${check.id} execution error: ${err.message}`,
-        };
-      }
+
+    const useParallel = options.parallel === true && phase.parallelChecks !== false;
+    const batch = useParallel
+      ? await verifyPhaseChecks(root, normSuite, phaseId, {})
+      : verifyPhaseChecksSync(root, normSuite, phaseId, {});
+
+    if (batch?.error) {
+      return { phaseId, exitCode: 2, status: 'blocked', error: `Phase ${phaseId} verification failed: ${batch.error}` };
     }
-    return { phaseId, exitCode: 0, status: 'success' };
+    if (batch.success) {
+      return { phaseId, exitCode: 0, status: 'success' };
+    }
+    const failing = (batch.results || []).find((r) => !r.success || r.checkResult?.result !== 'passed');
+    if (failing) {
+      return {
+        phaseId,
+        exitCode: 2,
+        status: 'blocked',
+        error: `Check ${failing.checkId} failed: ${
+          failing.checkResult?.reason || failing.error || 'Verification check unmet'
+        }`,
+      };
+    }
+    const violations = batch.antiGaming?.violations || [];
+    return {
+      phaseId,
+      exitCode: 2,
+      status: 'blocked',
+      error: `Anti-gaming gate blocked the phase: ${
+        violations.map((v) => v.code || v.rule).join(', ') || 'no violations recorded'
+      }`,
+    };
   };
 }
 
+/**
+ * Sequences phases over the manifest DAG, retrying non-terminal outcomes until a
+ * phase succeeds or the stagnation/circuit-breaker brakes trip.
+ */
 export class PlanGovernorJs {
-  constructor({ root, suite, manifest, dispatcher, maxRetries = 3 }) {
+  /**
+   * @param {{ root?: string, suite?: string, manifest: any, dispatcher?: PhaseDispatcher, dispatcherOptions?: { parallel?: boolean }, maxRetries?: number }} params
+   */
+  constructor({ root, suite, manifest, dispatcher, dispatcherOptions, maxRetries = 3 }) {
     this.root = root || process.cwd();
     this.suite = suite || '';
     this.manifest = manifest;
-    this.dispatcher = dispatcher || createVerificationDispatcher(this.root, this.suite, this.manifest);
+    this.dispatcher = dispatcher || createVerificationDispatcher(this.root, this.suite, this.manifest, dispatcherOptions);
     this.maxRetries = maxRetries;
   }
 
@@ -194,6 +280,13 @@ export class PlanGovernorJs {
   }
 }
 
+/**
+ * Loads a suite manifest and drives the Autonomous Governor across its phase DAG.
+ * @param {string} root
+ * @param {string} suite
+ * @param {OrchestrateOptions} [options]
+ * @returns {Promise<OrchestrationResult>}
+ */
 export async function runOrchestrate(root, suite, options = {}) {
   const normSuite = normalizeSuite(root, suite);
   const suiteDir = path.isAbsolute(normSuite) ? normSuite : path.join(root, normSuite);
@@ -245,6 +338,7 @@ export async function runOrchestrate(root, suite, options = {}) {
         suite,
         manifest: effectiveManifest,
         dispatcher: options.dispatcher,
+        dispatcherOptions: { parallel: options.parallelCheckers === true },
         maxRetries: options.maxRetries ?? 3,
       });
 

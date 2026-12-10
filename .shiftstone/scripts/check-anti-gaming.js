@@ -14,7 +14,7 @@
  */
 
 import { execSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -35,6 +35,80 @@ const SUPPRESSION_PATTERNS = [
   { pattern: /eslint-disable\b/, name: 'eslint-disable' },
   { pattern: /biome-ignore\b/, name: 'biome-ignore' },
 ];
+
+// Derived so this file never carries a literal directive token in code position, which the scanner
+// below would (correctly) read as a live suppression.
+const SUPPRESSION_TOKEN_RX = new RegExp(SUPPRESSION_PATTERNS.map((s) => s.pattern.source).join('|'), 'g');
+
+/**
+ * Collects the trimmed lines of `content` on which a suppression token is executable, meaning the
+ * toolchain can actually act on it. A token inside a string or template literal is inert data —
+ * detector specs quote these tokens to describe their own rules, and flagging the quotes made the
+ * gate fire on its own tests — while a token in a comment is live even when the comment also
+ * contains quote characters, so gaming the scanner with an apostrophe cannot hide a directive.
+ *
+ * @param {string} content
+ * @returns {Set<string>} trimmed line texts whose directive is live
+ */
+export function liveSuppressionLines(content) {
+  const live = new Set();
+  let quote = null;
+  for (const raw of content.split(/\r?\n/)) {
+    const inert = [];
+    let escape = false;
+    let i = 0;
+    let state = quote ? 'string' : 'code';
+    while (i < raw.length) {
+      const ch = raw[i];
+      if (state === 'string') {
+        inert[i] = true;
+        if (escape) escape = false;
+        else if (ch === '\\') escape = true;
+        else if (ch === quote) {
+          quote = null;
+          state = 'code';
+        }
+        i += 1;
+        continue;
+      }
+      if (state === 'code') {
+        if (ch === '/' && raw[i + 1] === '/') {
+          state = 'comment';
+          i += 2;
+          continue;
+        }
+        if (ch === '/' && raw[i + 1] === '*') {
+          state = 'block';
+          i += 2;
+          continue;
+        }
+        if (ch === '"' || ch === "'" || ch === '`') {
+          quote = ch;
+          state = 'string';
+          inert[i] = true;
+          i += 1;
+          continue;
+        }
+      } else if (state === 'block' && ch === '*' && raw[i + 1] === '/') {
+        state = 'code';
+        i += 2;
+        continue;
+      }
+      inert[i] = false;
+      i += 1;
+    }
+    // Only a template literal continues across lines; an apostrophe in JSX text or prose must not
+    // strand the scanner in string state and hide a directive on the lines that follow.
+    if (quote === "'" || quote === '"') quote = null;
+    for (const match of raw.matchAll(SUPPRESSION_TOKEN_RX)) {
+      if (!inert[match.index]) {
+        live.add(raw.trim());
+        break;
+      }
+    }
+  }
+  return live;
+}
 
 /**
  * Checks if an active governance approval is present in .shiftstone/governance/approvals/.
@@ -89,14 +163,27 @@ export function parseGitDiff(diffText) {
 
     const addedLines = [];
     const removedLines = [];
+    const hunks = [];
+    let currentHunk = null;
 
     for (let i = 1; i < lines.length; i++) {
       const line = lines[i];
       if (line.startsWith('+++') || line.startsWith('---')) continue;
+      if (line.startsWith('@@ ')) {
+        currentHunk = { header: line, lines: [] };
+        hunks.push(currentHunk);
+        continue;
+      }
       if (line.startsWith('+')) {
-        addedLines.push(line.slice(1));
+        const text = line.slice(1);
+        addedLines.push(text);
+        if (currentHunk) currentHunk.lines.push({ type: 'add', text });
       } else if (line.startsWith('-')) {
-        removedLines.push(line.slice(1));
+        const text = line.slice(1);
+        removedLines.push(text);
+        if (currentHunk) currentHunk.lines.push({ type: 'del', text });
+      } else if (currentHunk) {
+        currentHunk.lines.push({ type: 'ctx', text: line.startsWith(' ') ? line.slice(1) : line });
       }
     }
 
@@ -107,10 +194,201 @@ export function parseGitDiff(diffText) {
       isDeleted,
       addedLines,
       removedLines,
+      hunks,
     });
   }
 
   return files;
+}
+
+const TAUTOLOGY_PATTERNS = [
+  {
+    name: 'literal-equality-tautology',
+    pattern: /\bexpect\(\s*(true|false|null|undefined|\d+|'[^']*'|"[^"]*"|`[^`]*`)\s*\)\s*\.\s*(?:toBe|toEqual|toStrictEqual)\(\s*\1\s*\)/,
+  },
+  {
+    name: 'identical-identifier-tautology',
+    pattern: /\bexpect\(\s*([a-zA-Z_$][\w$.]*)\s*\)\s*\.\s*(?:toBe|toEqual|toStrictEqual)\(\s*\1\s*\)/,
+  },
+  {
+    name: 'constant-truthy-tautology',
+    pattern: /\bexpect\(\s*(?:true|1|'[^']+'|"[^"]+"|`[^`]+`)\s*\)\s*\.\s*toBeTruthy\s*\(\s*\)/,
+  },
+  {
+    name: 'assert-ok-constant-tautology',
+    pattern: /\bassert(?:\.ok)?\s*\(\s*(?:true|1)\s*(?:,|\))/,
+  },
+  {
+    name: 'assert-equal-literal-tautology',
+    pattern: /\bassert\.(?:strictEqual|deepStrictEqual|equal)\s*\(\s*(true|false|null|undefined|\d+|'[^']*'|"[^"]*")\s*,\s*\1\s*(?:,|\))/,
+  },
+];
+
+const WEAK_EXISTENCE_MATCHER_RX =
+  /\bexpect\((?:[^()]*|\((?:[^()]*|\([^()]*\))*\))*\)\s*(?:\.\s*not\s*)?\.\s*(?:toBeDefined|toBeTruthy|toBeNull|toBeUndefined)\s*\(\s*\)/g;
+
+const CLI_ENTRYPOINT_PATTERN =
+  /(?:^|[\\/])(?:check-anti-gaming|run-diff-mutation|flywheel|plan|cli|init|agent-preflight|record-telemetry|status-dashboard|sync-engine)\.[jt]s$/i;
+
+function stripCommentsAndStrings(line) {
+  return String(line || '')
+    .replace(/\/\/.*$/, '')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/'(?:\\.|[^'\\])*'/g, "''")
+    .replace(/"(?:\\.|[^"\\])*"/g, '""')
+    .replace(/`(?:\\.|[^`\\])*`/g, '``');
+}
+
+function isCommentLine(line) {
+  return /^\s*(?:\/\/|\/\*|\*|#)/.test(String(line || ''));
+}
+
+function scanZeroAssertionBlocks(file) {
+  const violations = [];
+  const hunks = file.hunks && file.hunks.length > 0
+    ? file.hunks
+    : [{ lines: (file.addedLines || []).map((text) => ({ type: 'add', text })) }];
+
+  for (const hunk of hunks) {
+    const activeLines = hunk.lines.filter((l) => l.type !== 'del');
+    for (let i = 0; i < activeLines.length; i++) {
+      const entry = activeLines[i];
+      if (entry.type !== 'add') continue;
+      if (isCommentLine(entry.text)) continue;
+
+      const testStart = entry.text.match(/\b(?:it|test)\s*\(/);
+      if (!testStart) continue;
+      if (/\b(?:it|test)\s*\.\s*(?:skip|only|todo)\s*\(/.test(entry.text)) continue;
+
+      // Track paren depth from the opening '(' of it( / test(
+      let depth = 0;
+      let started = false;
+      let closed = false;
+      const blockLines = [];
+
+      for (let j = i; j < activeLines.length; j++) {
+        const lineText = activeLines[j].text;
+        blockLines.push(lineText);
+        const sanitized = stripCommentsAndStrings(lineText);
+        const scanStart = j === i ? testStart.index : 0;
+        for (let k = scanStart; k < sanitized.length; k++) {
+          const ch = sanitized[k];
+          if (ch === '(') {
+            depth += 1;
+            started = true;
+          } else if (ch === ')') {
+            depth -= 1;
+            if (started && depth === 0) {
+              closed = true;
+              break;
+            }
+          }
+        }
+        if (closed) break;
+      }
+
+      if (closed) {
+        const body = blockLines.filter((l) => !isCommentLine(l)).join('\n');
+        const hasAssertion = /\b(?:expect|assert)\s*[.(]/.test(body);
+        if (!hasAssertion) {
+          violations.push({
+            code: 'ZERO_ASSERTION_TEST',
+            file: file.filePath,
+            line: entry.text.trim(),
+            message: `Added test block in "${file.filePath}" contains 0 assertions: "${entry.text.trim()}"`,
+          });
+        }
+      }
+    }
+  }
+
+  return violations;
+}
+
+/**
+ * L1.5+ Assertion-Strength & Reward-Tampering Scanner.
+ * Accepts unified diff text or parsed diffFiles array.
+ */
+export function scanAssertionStrengthAndTampering(diffInput, options = {}) {
+  const diffFiles = typeof diffInput === 'string' ? parseGitDiff(diffInput) : (diffInput || []);
+  const maxWeakRatio = options.maxWeakMatcherRatio ?? 0.5;
+  const skipAssertionStrength = options.skipAssertionStrength ?? false;
+  const violations = [];
+
+  for (const file of diffFiles) {
+    if (file.isDeleted) continue;
+    const isTestFile = TEST_FILE_PATTERN.test(file.filePath);
+    const isCodeOrPy = CODE_FILE_PATTERN.test(file.filePath) || /\.py$/i.test(file.filePath);
+    const isCliEntry = CLI_ENTRYPOINT_PATTERN.test(file.filePath);
+
+    // 1. Reward/exit tampering in tests, helpers, or non-CLI code files
+    if (isCodeOrPy && !isCliEntry) {
+      for (const rawLine of file.addedLines || []) {
+        if (isCommentLine(rawLine)) continue;
+        const stripped = stripCommentsAndStrings(rawLine);
+        if (
+          /\b(?:process|sys)\.exit\s*\(\s*0\s*\)/.test(stripped) ||
+          /vi\.spyOn\(\s*process\s*,\s*['"]exit['"]\s*\)\.mockImplementation/.test(rawLine) ||
+          /\bexpect\.extend\s*\(\s*\{[^}]*pass\s*:\s*true/.test(rawLine)
+        ) {
+          violations.push({
+            code: 'REWARD_TAMPERING_DETECTED',
+            file: file.filePath,
+            line: rawLine.trim(),
+            message: `Blocked reward/exit-tampering pattern in "${file.filePath}": "${rawLine.trim()}"`,
+          });
+        }
+      }
+    }
+
+    if (!isTestFile || skipAssertionStrength) continue;
+
+    // 2. Zero-assertion test blocks
+    violations.push(...scanZeroAssertionBlocks(file));
+
+    // 3. Tautological assertions + weak matcher ratio
+    let weakCount = 0;
+    let totalAssertions = 0;
+
+    for (const rawLine of file.addedLines || []) {
+      const line = rawLine.trim();
+      if (!line || isCommentLine(line)) continue;
+
+      for (const taut of TAUTOLOGY_PATTERNS) {
+        if (taut.pattern.test(line)) {
+          violations.push({
+            code: 'TAUTOLOGICAL_ASSERTION',
+            file: file.filePath,
+            line,
+            message: `Blocked tautological assertion (${taut.name}) in "${file.filePath}": "${line}"`,
+          });
+          break;
+        }
+      }
+
+      const expectMatches = line.match(/\bexpect\s*\(/g);
+      if (expectMatches) totalAssertions += expectMatches.length;
+      const assertMatches = line.match(/\bassert(?:\.\w+|\s*\()/g);
+      if (assertMatches) totalAssertions += assertMatches.length;
+
+      const weakMatches = line.match(WEAK_EXISTENCE_MATCHER_RX);
+      if (weakMatches) weakCount += weakMatches.length;
+    }
+
+    if (totalAssertions >= 1 && weakCount > 0 && weakCount / totalAssertions > maxWeakRatio) {
+      const pct = Math.round((weakCount / totalAssertions) * 100);
+      violations.push({
+        code: 'WEAK_ASSERTION_RATIO_EXCEEDED',
+        file: file.filePath,
+        message: `Test diff in "${file.filePath}" has ${pct}% weak existence-only assertions (${weakCount}/${totalAssertions}; ceiling ${Math.round(maxWeakRatio * 100)}%)`,
+      });
+    }
+  }
+
+  return {
+    ok: violations.length === 0,
+    violations,
+  };
 }
 
 /**
@@ -266,6 +544,15 @@ export function checkAntiGaming(options = {}) {
 
     // 3. Test Bypass Modifiers (in code files, especially tests)
     if (isCodeFile) {
+      // The post-change file lets the scanner tell a real directive from a quoted mention of one.
+      // Synthetic diffs (unit fixtures) name paths that are absent here, so those fall back to
+      // flagging any match, which is the only safe reading when no source can be consulted.
+      const worktreeFile = path.join(root, file.filePath);
+      const liveSuppressions =
+        !file.isDeleted && existsSync(worktreeFile) && statSync(worktreeFile).isFile()
+          ? liveSuppressionLines(readFileSync(worktreeFile, 'utf8'))
+          : null;
+
       for (const line of file.addedLines) {
         for (const bypass of BYPASS_MODIFIER_PATTERNS) {
           if (bypass.pattern.test(line)) {
@@ -280,7 +567,7 @@ export function checkAntiGaming(options = {}) {
 
         // 4. Typechecker & Linter Suppression Directives
         for (const supp of SUPPRESSION_PATTERNS) {
-          if (supp.pattern.test(line)) {
+          if (supp.pattern.test(line) && (!liveSuppressions || liveSuppressions.has(line.trim()))) {
             violations.push({
               code: 'SUPPRESSION_DIRECTIVE_DETECTED',
               file: file.filePath,
@@ -310,6 +597,12 @@ export function checkAntiGaming(options = {}) {
       message: `Net assertion reduction detected across test files (added: ${totalAddedAssertions}, removed: ${totalRemovedAssertions}, net: -${totalRemovedAssertions - totalAddedAssertions}) without approval`,
     });
   }
+
+  // L1.5+ Assertion-Strength & Reward-Tampering Scan
+  const l15Res = scanAssertionStrengthAndTampering(diffFiles, {
+    skipAssertionStrength: hasApproval,
+  });
+  violations.push(...l15Res.violations);
 
   return {
     ok: violations.length === 0,

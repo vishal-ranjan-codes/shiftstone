@@ -1,5 +1,6 @@
-import { describe, expect, it, beforeEach, afterEach } from 'vitest';
-import { existsSync, unlinkSync, writeFileSync } from 'node:fs';
+import { describe, expect, it, afterAll, beforeEach, afterEach } from 'vitest';
+import { existsSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -11,9 +12,17 @@ import {
 } from '../agent-preflight.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
-const RECEIPT_PATH = path.join(ROOT, PREFLIGHT_RECEIPT_FILENAME);
+// Vitest forks a process per file, and the hook-side preflight suite exercises the same receipt
+// contract. Sharing the workspace-root receipt makes the two suites delete each other's evidence.
+const TMP_DIR = mkdtempSync(path.join(os.tmpdir(), 'shiftstone-preflight-'));
+const RECEIPT_PATH = path.join(TMP_DIR, PREFLIGHT_RECEIPT_FILENAME);
 
 describe('Unit U10: 4-Layer Agent Pre-Flight Gate (UG-11)', () => {
+  beforeEach(() => {
+    if (existsSync(RECEIPT_PATH)) {
+      unlinkSync(RECEIPT_PATH);
+    }
+  });
   beforeEach(() => {
     if (existsSync(RECEIPT_PATH)) {
       unlinkSync(RECEIPT_PATH);
@@ -26,10 +35,15 @@ describe('Unit U10: 4-Layer Agent Pre-Flight Gate (UG-11)', () => {
     }
   });
 
+  afterAll(() => {
+    rmSync(TMP_DIR, { recursive: true, force: true });
+  });
+
   it('TS-U10-01 (L2): fails when missing a required skill or Bible chapter for a route file', () => {
     // Declaring skills that omit required skills (e.g. only 'bookkeeping')
     const result = runPreflight({
       root: ROOT,
+      receiptPath: RECEIPT_PATH,
       target: 'app/routes/dashboard.tsx',
       skills: ['bookkeeping'], // missing react-router-routing, react-router-data-loading
       bible: ['docs/bible/08-api-contracts/route-contracts.md'],
@@ -45,6 +59,7 @@ describe('Unit U10: 4-Layer Agent Pre-Flight Gate (UG-11)', () => {
   it('TS-U10-01b (L2): fails when Bible document is missing or invalid', () => {
     const result = runPreflight({
       root: ROOT,
+      receiptPath: RECEIPT_PATH,
       target: 'app/routes/dashboard.tsx',
       skills: ['react-router-routing', 'react-router-data-loading', 'ss-plan'],
       bible: ['docs/bible/non-existent-chapter.md'],
@@ -59,6 +74,7 @@ describe('Unit U10: 4-Layer Agent Pre-Flight Gate (UG-11)', () => {
   it('TS-U10-01c (L2): fails when verify-cmd is omitted', () => {
     const result = runPreflight({
       root: ROOT,
+      receiptPath: RECEIPT_PATH,
       target: 'app/routes/dashboard.tsx',
       skills: ['react-router-routing', 'react-router-data-loading', 'ss-plan'],
       bible: ['docs/bible/08-api-contracts/route-contracts.md'],
@@ -72,6 +88,7 @@ describe('Unit U10: 4-Layer Agent Pre-Flight Gate (UG-11)', () => {
   it('TS-U10-02 (L2): passes with valid skills/bible and allows --check to pass', () => {
     const preflight = runPreflight({
       root: ROOT,
+      receiptPath: RECEIPT_PATH,
       target: 'app/routes/dashboard.tsx',
       verifyCmd: 'npm test',
     });
@@ -82,12 +99,12 @@ describe('Unit U10: 4-Layer Agent Pre-Flight Gate (UG-11)', () => {
     expect(existsSync(RECEIPT_PATH)).toBe(true);
 
     // Verify --check on covered file
-    const check1 = checkReceipt('app/routes/dashboard.tsx', ROOT);
+    const check1 = checkReceipt('app/routes/dashboard.tsx', ROOT, { receiptPath: RECEIPT_PATH });
     expect(check1.ok).toBe(true);
     expect(check1.receipt.verifyCmd).toBe('npm test');
 
     // Verify --check on uncovered file
-    const check2 = checkReceipt('supabase/migrations/999_schema.sql', ROOT);
+    const check2 = checkReceipt('supabase/migrations/999_schema.sql', ROOT, { receiptPath: RECEIPT_PATH });
     expect(check2.ok).toBe(false);
     expect(check2.code).toBe('PREFLIGHT_SCOPE_MISMATCH');
   });
@@ -106,7 +123,7 @@ describe('Unit U10: 4-Layer Agent Pre-Flight Gate (UG-11)', () => {
     };
     writeFileSync(RECEIPT_PATH, JSON.stringify(expiredReceipt), 'utf8');
 
-    const check = checkReceipt('app/routes/dashboard.tsx', ROOT);
+    const check = checkReceipt('app/routes/dashboard.tsx', ROOT, { receiptPath: RECEIPT_PATH });
     expect(check.ok).toBe(false);
     expect(check.code).toBe('PREFLIGHT_RECEIPT_EXPIRED');
   });

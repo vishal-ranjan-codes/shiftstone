@@ -3,9 +3,11 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   compileInitializationBrief,
+  generateDayOneProductPlan,
   generateInitializationPlan,
   generatePlanManifest,
 } from '../../init/init-plan-generator.js';
+import { validateMigrationSql } from '../../init/app-scaffolder.js';
 import { validatePlans } from '../../scripts/validate-plans.js';
 
 describe('Unit U17 — Tier 2 Workspace Initialization Plan Suite Generator', () => {
@@ -158,9 +160,106 @@ describe('Unit U17 — Tier 2 Workspace Initialization Plan Suite Generator', ()
       const validationResult = validatePlans(targetSuite, testRoot);
 
       expect(validationResult.errors).toEqual([]);
-      expect(validationResult.suites.length).toBe(1);
-      expect(validationResult.suites[0].status).toBe('valid');
-      expect(validationResult.suites[0].phaseCount).toBe(5);
+      // Annotate locally: validatePlans() in scripts/** is untyped at source (owned by another work unit).
+      const suites: Array<{ status: string; phaseCount?: number }> = validationResult.suites;
+      expect(suites.length).toBe(1);
+      expect(suites[0].status).toBe('valid');
+      expect(suites[0].phaseCount).toBe(5);
+    });
+  });
+
+  describe('Phase 5 Hardening — AI Schema Architect, PRD Backlog & Day-1 Plan (U12, U13, U14)', () => {
+    it('TS-U12-01 (L1): generated phase-2 contract dispatches ss-new-migration Schema Architect with PRD invariants', () => {
+      const context = {
+        projectName: 'SchemaForge',
+        entities: ['invoices', 'line_items'],
+        businessInvariants: ['An approved invoice cannot be deleted or mutated.'],
+      };
+
+      generateInitializationPlan(testRoot, context);
+      const phase2Path = path.join(
+        testRoot,
+        'docs',
+        'plans',
+        'workspace-initialization',
+        'phase-2-app-scaffolding-and-theming.md'
+      );
+      const phase2 = readFileSync(phase2Path, 'utf8');
+
+      expect(phase2).toContain('ss-new-migration');
+      expect(phase2).toContain('Schema Architect');
+      expect(phase2).toContain('validateMigrationSql');
+      expect(phase2).toContain('An approved invoice cannot be deleted or mutated.');
+    });
+
+    it('TS-U12-02 (L1): validateMigrationSql passes multi-table RLS DDL and flags un-expanded dummy stubs', () => {
+      const realDdl = `
+CREATE TABLE IF NOT EXISTS public.invoices (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  workspace_id UUID NOT NULL,
+  invoice_number TEXT NOT NULL,
+  amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0),
+  status TEXT NOT NULL DEFAULT 'draft',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE public.invoices ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "invoices_select" ON public.invoices FOR SELECT TO authenticated USING (true);
+`;
+      const passResult = validateMigrationSql(realDdl, {
+        domainFields: ['invoice_number', 'amount_cents', 'status'],
+      });
+      expect(passResult.valid).toBe(true);
+      expect(passResult.errors).toEqual([]);
+
+      const dummyStub = `
+CREATE TABLE IF NOT EXISTS public.invoices (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  workspace_id UUID NOT NULL REFERENCES public.workspaces(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE public.invoices ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "invoices_select" ON public.invoices FOR SELECT TO authenticated USING (true);
+`;
+      const failResult = validateMigrationSql(dummyStub, {
+        domainFields: ['invoice_number', 'amount_cents', 'status'],
+      });
+      expect(failResult.valid).toBe(false);
+      expect(failResult.errors.some((e: string) => /dummy|metadata JSONB|domain/i.test(e))).toBe(true);
+    });
+
+    it('TS-U13-02 (L1): generated phase-4 contract targets ss-backlog synthesis and rejects stale seed files', () => {
+      generateInitializationPlan(testRoot, { projectName: 'BacklogPro' });
+      const phase4Path = path.join(
+        testRoot,
+        'docs',
+        'plans',
+        'workspace-initialization',
+        'phase-4-actionable-task-backlog.md'
+      );
+      const phase4 = readFileSync(phase4Path, 'utf8');
+
+      expect(phase4).toContain('ss-backlog');
+      expect(phase4).toContain('<= 12');
+      expect(phase4).toContain('pending-synthesis');
+      expect(phase4.toLowerCase()).toContain('stale');
+    });
+
+    it('AC-U14-01 (L1): generateDayOneProductPlan emits valid plan-manifest/v1 suite under docs/plans/phase-1-<slug>/', () => {
+      const res = generateDayOneProductPlan(testRoot, {
+        projectName: 'LegalStream',
+        productThesis: 'Contract automation',
+      });
+      expect(res.success).toBe(true);
+      expect(res.suiteRelPath).toBe('docs/plans/phase-1-legalstream');
+
+      const validation = validatePlans(res.suiteRelPath, testRoot);
+      expect(validation.errors).toEqual([]);
+      // Annotate locally: validatePlans() in scripts/** is untyped at source (owned by another work unit).
+      const dayOneSuites: Array<{ status: string }> = validation.suites;
+      expect(dayOneSuites[0].status).toBe('valid');
     });
   });
 });

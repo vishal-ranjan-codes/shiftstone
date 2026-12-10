@@ -288,7 +288,7 @@ describe('sync-engine.js — templated governance rule parity (REQ-08 / audit W5
       }
 
       // AC-U8-04: the child's rule headings keep their placeholder form.
-      for (const rel of ['static-rules/verification.md', 'static-rules/governance.md', 'static-rules/security.md']) {
+      for (const rel of ['static-rules/verification.md', 'path-scoped-rules/governance.md', 'static-rules/security.md']) {
         const childText = readFileSync(path.join(DEFAULT_CHILD_ROOT, '.shiftstone', rel), 'utf8');
         expect(childText, rel).toContain('{{PROJECT_NAME}}');
         expect(childText, rel).not.toContain('ShiftStone Engineering Hub');
@@ -316,6 +316,58 @@ describe('sync-engine.js — templated governance rule parity (REQ-08 / audit W5
       const check = syncEngine({ parentRoot: parentTemp, childRoot: childTemp, direction: 'outward', check: true });
       expect(check.ok).toBe(true);
       expect(check.stats.identical).toBe(5);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('TS-U1-01: syncs bin/ and shared ss-* skills while skipping protected skill boundaries and checking runtime deps', () => {
+    const { parentTemp, childTemp, cleanup } = makePair();
+    try {
+      const writeRoot = (root: string, rel: string, body: string) => {
+        const abs = path.join(root, rel);
+        mkdirSync(path.dirname(abs), { recursive: true });
+        writeFileSync(abs, body, 'utf8');
+      };
+
+      // Shared root surfaces
+      writeRoot(parentTemp, 'bin/plan.js', '#!/usr/bin/env node\nconsole.log("v2");\n');
+      writeRoot(childTemp, 'bin/plan.js', '#!/usr/bin/env node\nconsole.log("v1");\n');
+
+      writeRoot(parentTemp, '.agents/skills/ss-init/SKILL.md', '# ss-init v2\n');
+      writeRoot(childTemp, '.agents/skills/ss-init/SKILL.md', '# ss-init v1\n');
+
+      // Protected skill boundaries (must never be overwritten)
+      writeRoot(parentTemp, '.agents/skills/ss-sync-engine/SKILL.md', '# hub-only\n');
+      writeRoot(parentTemp, '.agents/skills/ss-docs/instructions.md', '# hub docs map\n');
+      writeRoot(childTemp, '.agents/skills/ss-docs/instructions.md', '# starter docs map\n');
+
+      // Runtime dependencies parity
+      writeRoot(parentTemp, '.shiftstone/package.json', JSON.stringify({ dependencies: { ajv: '8.17.1', yaml: '^2.8.1' } }, null, 2));
+      writeRoot(childTemp, '.shiftstone/package.json', JSON.stringify({ dependencies: { yaml: '^2.8.1' } }, null, 2));
+
+      // Check should fail because bin/plan.js, ss-init/SKILL.md, and ajv dep drifted
+      const checkBefore = syncEngine({ parentRoot: parentTemp, childRoot: childTemp, direction: 'outward', check: true });
+      expect(checkBefore.ok).toBe(false);
+      expect(checkBefore.diff.updated.some((u) => u.rel === 'bin/plan.js')).toBe(true);
+      expect(checkBefore.diff.updated.some((u) => u.rel === '.agents/skills/ss-init/SKILL.md')).toBe(true);
+      expect(checkBefore.diff.dependencyMismatches.some((e) => e.includes('ajv'))).toBe(true);
+      expect(checkBefore.diff.protectedSkipped).toContain('.agents/skills/ss-sync-engine/SKILL.md');
+      expect(checkBefore.diff.protectedSkipped).toContain('.agents/skills/ss-docs/instructions.md');
+
+      // Outward sync updates bin/ and ss-init, leaves protected files untouched
+      const synced = syncEngine({ parentRoot: parentTemp, childRoot: childTemp, direction: 'outward', dryRun: false });
+      expect(synced.ok).toBe(true);
+      expect(synced.diff.dependencyMismatches.some((e) => e.includes('ajv'))).toBe(true);
+      expect(readFileSync(path.join(childTemp, 'bin/plan.js'), 'utf8')).toContain('v2');
+      expect(readFileSync(path.join(childTemp, '.agents/skills/ss-init/SKILL.md'), 'utf8')).toContain('v2');
+      expect(readFileSync(path.join(childTemp, '.agents/skills/ss-docs/instructions.md'), 'utf8')).toBe('# starter docs map\n');
+      expect(existsSync(path.join(childTemp, '.agents/skills/ss-sync-engine/SKILL.md'))).toBe(false);
+
+      // Once child package.json includes compatible ajv, check passes exit 0
+      writeRoot(childTemp, '.shiftstone/package.json', JSON.stringify({ dependencies: { ajv: '8.17.1', yaml: '^2.8.1' } }, null, 2));
+      const checkAfter = syncEngine({ parentRoot: parentTemp, childRoot: childTemp, direction: 'outward', check: true });
+      expect(checkAfter.ok).toBe(true);
     } finally {
       cleanup();
     }

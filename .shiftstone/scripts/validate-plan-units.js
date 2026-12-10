@@ -20,11 +20,24 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 const UNIT_ID_PATTERN = /^U[0-9]{1,3}$/;
-const PHASE_ID_PATTERN = /^phase-[0-9]+$/;
-const REQ_ID_PATTERN = /^(UG|REQ|A|B|C|D)-[0-9]{1,3}$/;
+const PHASE_ID_PATTERN = /^(?:P[1-9][0-9]*[a-z]?|phase-[0-9]+[a-z]?)$/;
+const REQ_ID_PATTERN = /^(UG|REQ|FR|NFR|US|FEAT|BUG|A|B|C|D)-[0-9]{1,4}$/;
 const AC_ID_PATTERN = /^AC-U[0-9]{1,3}-[0-9]{1,2}$/;
 const TS_ID_PATTERN = /^TS-U[0-9]{1,3}-[0-9]{1,2}$/;
-const VALID_LAYERS = new Set(['core', 'pack', 'core+pack']);
+const VALID_LAYERS = new Set([
+  'core',
+  'pack',
+  'core+pack',
+  'frontend',
+  'backend',
+  'database',
+  'api',
+  'ui',
+  'infra',
+  'shared',
+  'docs',
+  'fullstack',
+]);
 const VALID_STATUSES = new Set(['planned', 'in-progress', 'completed', 'blocked']);
 const VALID_TEST_LEVELS = new Set(['L1', 'L1.5', 'L2', 'L3', 'L4']);
 
@@ -52,8 +65,8 @@ export function parseArrayFromField(fieldStr) {
 export function extractPlanUnitsFromMarkdown(content, filePath) {
   const units = [];
   const lines = content.split(/\r?\n/);
-  const phaseMatch = path.basename(filePath).match(/^(phase-[0-9]+)/);
-  const phaseId = phaseMatch ? phaseMatch[1] : 'phase-0';
+  const phaseMatch = path.basename(filePath).match(/^(phase-[0-9]+[a-z]?)/);
+  const phaseId = phaseMatch ? phaseMatch[1] : 'P1';
 
   let currentUnit = null;
   let currentSection = null;
@@ -99,7 +112,7 @@ export function extractPlanUnitsFromMarkdown(content, filePath) {
       }
     }
 
-    const layerMatch = line.match(/^-\s+\*\*Layer:\*\*\s+[`"']?([a-z+]+)[`"']?/i);
+    const layerMatch = line.match(/^-\s+\*\*Layer:\*\*\s+[`"']?([a-z+-]+)[`"']?/i);
     if (layerMatch) {
       currentUnit.layer = layerMatch[1].trim();
       currentSection = null;
@@ -213,7 +226,7 @@ export function validateSinglePlanUnit(unit) {
     violations.push({
       code: 'INVALID_PHASE_ID',
       unitId: uid,
-      message: `Unit ${uid} phaseId '${unit.phaseId}' must match ^phase-[0-9]+$`,
+      message: `Unit ${uid} phaseId '${unit.phaseId}' must match ^(?:P[1-9][0-9]*[a-z]?|phase-[0-9]+[a-z]?)$`,
     });
   }
 
@@ -254,7 +267,7 @@ export function validateSinglePlanUnit(unit) {
           code: 'INVALID_REQUIREMENT_ID',
           unitId: uid,
           requirementId: req,
-          message: `Unit ${uid} requirementId '${req}' must match ^(UG|REQ|A|B|C|D)-[0-9]{1,3}$`,
+          message: `Unit ${uid} requirementId '${req}' must match ^(UG|REQ|FR|NFR|US|FEAT|BUG|A|B|C|D)-[0-9]{1,4}$`,
         });
       }
     }
@@ -451,13 +464,17 @@ export function validatePlanUnits(options = {}) {
   } else {
     // Scan docs/plans/universal-workspace-v2.1-upgrade/phase-*.md
     const suiteDir = options.suiteDir
-      ? path.resolve(options.suiteDir)
+      ? (path.isAbsolute(options.suiteDir) ? options.suiteDir : path.resolve(root, options.suiteDir))
       : path.join(root, 'docs', 'plans', 'universal-workspace-v2.1-upgrade');
 
     if (existsSync(suiteDir)) {
       const files = readdirSync(suiteDir)
         .filter((f) => f.startsWith('phase-') && f.endsWith('.md'))
         .sort();
+
+      if (files.length === 0 && existsSync(path.join(suiteDir, 'CONTEXT.md'))) {
+        files.push('CONTEXT.md');
+      }
 
       for (const f of files) {
         const fullPath = path.join(suiteDir, f);

@@ -60,7 +60,45 @@ export const EXEMPT_FILENAMES = new Set([
 ]);
 
 /**
+ * @typedef {Object} SynthesisViolation
+ * @property {string} file          Absolute path of the offending markdown file.
+ * @property {string} relativePath  Path relative to the scanned Bible directory (posix separators).
+ * @property {number} line          1-based line number of the finding.
+ * @property {string} rule          Machine-readable rule id (also mirrored in `code`).
+ * @property {string} code          Machine-readable rule id.
+ * @property {string} message       Human-readable explanation of the violation.
+ * @property {string} [match]       Raw matched text (placeholder rules only).
+ */
+
+/**
+ * @typedef {Object} BibleSynthesisReport
+ * @property {boolean} ok                    True when zero violations were detected.
+ * @property {boolean} valid                 Alias of `ok` for validator-contract parity.
+ * @property {number} filesScanned           Total markdown files scanned.
+ * @property {number} topicFilesScanned      Files treated as authored topic chapters.
+ * @property {SynthesisViolation[]} violations
+ */
+
+/**
+ * @typedef {Object} BibleSynthesisOptions
+ * @property {string} [starterTemplateDir]  Directory of starter boilerplate to diff topic files against.
+ * @property {string} [baselineDir]         Alias of `starterTemplateDir`.
+ * @property {Record<string, string>} [baselineFiles]  Map of relative path -> baseline text.
+ * @property {number} [minLines]            Non-blank line floor for topic files (default 30).
+ * @property {number} [minWords]            Word floor for topic files (default 300).
+ * @property {boolean} [substantive]        Force the substantive-depth checks on.
+ * @property {boolean} [isOverlay]          Treat the directory as a pack overlay (skips depth checks).
+ * @property {string[]} [domainEntities]    Domain nouns required to appear at least once per topic file.
+ * @property {string[]} [projectNouns]      Alias of `domainEntities`.
+ * @property {string[]} [domainVocabulary]  Alias of `domainEntities`.
+ */
+
+/**
  * Check if a file is an authored topic chapter rather than an index or root log.
+ *
+ * @param {string} relativePath
+ * @param {string} fileName
+ * @returns {boolean}
  */
 export function isTopicFile(relativePath, fileName) {
   if (EXEMPT_FILENAMES.has(fileName)) return false;
@@ -101,8 +139,8 @@ export function collectMarkdownFiles(dir) {
  * starter boilerplate diffs, substantive depth floors, and domain vocabulary density.
  *
  * @param {string} [bibleDir] Directory to scan
- * @param {object} [options]
- * @returns {object} Validation report
+ * @param {BibleSynthesisOptions} [options]
+ * @returns {BibleSynthesisReport} Validation report
  */
 export function validateBibleSynthesis(bibleDir = DEFAULT_BIBLE_DIR, options = {}) {
   const violations = [];

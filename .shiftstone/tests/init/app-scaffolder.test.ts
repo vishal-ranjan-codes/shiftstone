@@ -5,6 +5,7 @@ import {
   BASELINE_ENV_KEYS,
   KNOWN_SERVICES,
   RR8_BASELINE_ENV_KEYS,
+  applyServiceOverlays,
   formatMigrationTimestamp,
   generateDatabaseTypes,
   scaffoldApplicationDomain,
@@ -13,6 +14,7 @@ import {
   syncThemeConfig,
   synthesizeInitialMigration,
 } from '../../init/app-scaffolder.js';
+import { main as initMain } from '../../init.js';
 
 describe('Unit U16 — Application Domain Scaffolding Engine', () => {
   const testRoot = path.join(__dirname, '..', '..', 'tmp', 'test-app-scaffolder');
@@ -283,6 +285,94 @@ export default [
       // Verify registered in app/routes.ts
       const updatedRoutes = readFileSync(path.join(appDir, 'routes.ts'), 'utf8');
       expect(updatedRoutes).toContain('route("dashboard/projects", "routes/dashboard-projects.tsx")');
+    });
+  });
+
+  describe('Unit U11 — Atomic Modular Service Overlay Engine', () => {
+    it('TS-U11-01: adds dodopayments + qstash and removes cloudflare-cron on a temp RR8 app fixture', () => {
+      const rr8AppPath = path.join(testRoot, 'apps', 'web');
+      mkdirSync(rr8AppPath, { recursive: true });
+      writeFileSync(
+        path.join(rr8AppPath, 'package.json'),
+        JSON.stringify({ name: 'rr8-app', version: '0.1.0', dependencies: { '@supabase/supabase-js': '^2.45.0' } }, null, 2),
+        'utf8',
+      );
+      writeFileSync(
+        path.join(rr8AppPath, '.env.example'),
+        'SUPABASE_URL="https://example.supabase.co"\nCLOUDFLARE_CRON_SECRET="old_cron"\n',
+        'utf8',
+      );
+      writeFileSync(
+        path.join(rr8AppPath, '.dev.vars.example'),
+        'SUPABASE_URL="https://example.supabase.co"\nCLOUDFLARE_CRON_SECRET="old_cron"\n',
+        'utf8',
+      );
+
+      const res = applyServiceOverlays(testRoot, rr8AppPath, {
+        add: ['dodopayments', 'qstash'],
+        remove: ['cloudflare-cron'],
+      });
+
+      expect(res.success).toBe(true);
+      const pkg = JSON.parse(readFileSync(path.join(rr8AppPath, 'package.json'), 'utf8'));
+      expect(pkg.dependencies['@dodopayments/dodopayments']).toBeDefined();
+      expect(pkg.dependencies['@upstash/qstash']).toBeDefined();
+
+      const envText = readFileSync(path.join(rr8AppPath, '.env.example'), 'utf8');
+      expect(envText).toContain('DODO_PAYMENTS_API_KEY');
+      expect(envText).toContain('QSTASH_TOKEN');
+      expect(envText).not.toContain('CLOUDFLARE_CRON_SECRET');
+
+      const devVarsText = readFileSync(path.join(rr8AppPath, '.dev.vars.example'), 'utf8');
+      expect(devVarsText).toContain('QSTASH_TOKEN');
+      expect(devVarsText).not.toContain('CLOUDFLARE_CRON_SECRET');
+    });
+
+    it('TS-U11-02: runs service overlay twice via CLI/engine idempotently without duplicate env keys or JSON corruption', async () => {
+      const rr8AppPath = path.join(testRoot, 'apps', 'web');
+      mkdirSync(rr8AppPath, { recursive: true });
+      writeFileSync(
+        path.join(rr8AppPath, 'package.json'),
+        JSON.stringify({ name: 'rr8-app', version: '0.1.0', dependencies: {} }, null, 2),
+        'utf8',
+      );
+      writeFileSync(
+        path.join(rr8AppPath, '.env.example'),
+        'SUPABASE_URL="https://example.supabase.co"\nCLOUDFLARE_CRON_SECRET="old_cron"\n',
+        'utf8',
+      );
+      writeFileSync(
+        path.join(rr8AppPath, '.dev.vars.example'),
+        'SUPABASE_URL="https://example.supabase.co"\nCLOUDFLARE_CRON_SECRET="old_cron"\n',
+        'utf8',
+      );
+
+      const code1 = await initMain([
+        '--add-service=qstash',
+        '--remove-service=cloudflare-cron',
+        `--root=${testRoot}`,
+      ]);
+      const code2 = await initMain([
+        '--add-service=qstash',
+        '--remove-service=cloudflare-cron',
+        `--root=${testRoot}`,
+      ]);
+
+      expect(code1).toBe(0);
+      expect(code2).toBe(0);
+
+      const pkg = JSON.parse(readFileSync(path.join(rr8AppPath, 'package.json'), 'utf8'));
+      expect(pkg.dependencies['@upstash/qstash']).toBeDefined();
+
+      const envText = readFileSync(path.join(rr8AppPath, '.env.example'), 'utf8');
+      const tokenMatches = envText.match(/QSTASH_TOKEN=/g) || [];
+      expect(tokenMatches.length).toBe(1);
+      expect(envText).not.toContain('CLOUDFLARE_CRON_SECRET');
+
+      const devVarsText = readFileSync(path.join(rr8AppPath, '.dev.vars.example'), 'utf8');
+      const devTokenMatches = devVarsText.match(/QSTASH_TOKEN=/g) || [];
+      expect(devTokenMatches.length).toBe(1);
+      expect(devVarsText).not.toContain('CLOUDFLARE_CRON_SECRET');
     });
   });
 });

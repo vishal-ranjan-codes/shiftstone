@@ -440,11 +440,26 @@ export function normalizeToDesignTokens(context = {}, options = {}) {
 }
 
 /**
+ * @typedef {Object} BrandImportSuccess
+ * @property {true} success
+ * @property {string} blueprintPath  Absolute path of the written BRAND-BLUEPRINT.md.
+ * @property {string} tokensPath     Absolute path of the written brand-tokens.json.
+ * @property {Record<string, any>} tokens     Normalized W3C Design Tokens payload.
+ * @property {Record<string, any>} context    Merged brand context (colors, typography, archetype).
+ */
+
+/**
+ * @typedef {Object} BrandImportFailure
+ * @property {false} success
+ * @property {string} error          Reason ingestion could not proceed.
+ */
+
+/**
  * Imports brand assets from an external directory or file into docs/brand/.
  *
  * @param {string} sourcePath - Absolute or relative path to brand assets directory or file.
  * @param {string} targetRoot - Workspace target root directory.
- * @returns {{ success: boolean, blueprintPath?: string, tokensPath?: string, tokens?: Record<string, any>, context?: Record<string, any>, error?: string }}
+ * @returns {BrandImportSuccess | BrandImportFailure}
  */
 export function importExternalBrand(sourcePath, targetRoot = process.cwd()) {
   if (!existsSync(sourcePath)) {

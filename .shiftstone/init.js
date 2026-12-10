@@ -22,7 +22,8 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { composeArchetypes, parseArchetypeList } from './init/compose.js';
+import { applyServiceOverlays } from './init/app-scaffolder.js';
+import { classifyStackInput, composeArchetypes, parseArchetypeList, persistStackLayers } from './init/compose.js';
 import { interview } from './init/interview.js';
 import { listPackNames, loadPack } from './init/pack-loader.js';
 import {
@@ -35,6 +36,7 @@ import { setupDualRepo } from './init/dual-repo.js';
 import {
   DEFAULT_SKIP_DIRS,
   buildVariables,
+  scanRemainingTokens,
   substituteInTree,
 } from './init/variables.js';
 
@@ -68,9 +70,12 @@ export function parseFlags(argv = []) {
   flags.workspaceRepo = valueOf('--workspace-repo');
   flags.appRepo = valueOf('--app-repo');
   flags.skills = valueOf('--skills');
-  flags.cloneStarter = has('--clone-starter') || has('--copy-starter');
+  flags.skipStarter = has('--skip-starter');
+  flags.cloneStarter = !flags.skipStarter;
   flags.starterRepo = valueOf('--starter-repo');
   flags.starterPath = valueOf('--starter-path');
+  flags.addService = valueOf('--add-service');
+  flags.removeService = valueOf('--remove-service');
   flags.nonInteractive =
     has('-y') || has('--non-interactive') || has('--yes');
   flags.root = valueOf('--root');
@@ -88,7 +93,8 @@ function answersFromFlags(flags) {
     workspaceRepo: flags.workspaceRepo ?? null,
     appRepo: flags.appRepo ?? null,
     skills: flags.skills ?? null,
-    cloneStarter: Boolean(flags.cloneStarter),
+    cloneStarter: !flags.skipStarter,
+    skipStarter: Boolean(flags.skipStarter),
     starterRepo: flags.starterRepo,
     starterPath: flags.starterPath,
   };
@@ -176,6 +182,29 @@ export async function main(argv = process.argv.slice(2)) {
   const root = flags.root ?? ROOT;
   if (flags.validate) return runValidate(flags, root);
 
+  const parseServiceList = (raw) =>
+    String(raw || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  if (
+    (flags.addService || flags.removeService) &&
+    !flags.archetype &&
+    !flags.archetypes &&
+    !flags.projectName &&
+    !flags.layout
+  ) {
+    const add = parseServiceList(flags.addService);
+    const remove = parseServiceList(flags.removeService);
+    const targetAppPath = flags.appPath || 'apps/web';
+    const overlayResult = applyServiceOverlays(root, targetAppPath, { add, remove });
+    console.log(
+      `${colors.green}Service overlays applied${colors.reset} (${targetAppPath}): +[${overlayResult.added.join(', ')}] -[${overlayResult.removed.join(', ')}]`,
+    );
+    return 0;
+  }
+
   printBanner();
 
   const needsInterview =
@@ -214,10 +243,15 @@ export async function main(argv = process.argv.slice(2)) {
 
   const hookContext = { root, composition, answers, colors };
 
+  if (answers.stackDescription) {
+    const stackLayers = classifyStackInput(answers.stackDescription, listPackNames(root));
+    persistStackLayers(root, stackLayers);
+  }
+
   const preHooks = await runHooks(composition, 'pre', hookContext);
   for (const hook of preHooks) console.log(`   🔧 pre-init hook: ${hook}`);
 
-  seedGovernance({ root, composition, answers });
+  await seedGovernance({ root, composition, answers });
 
   const variables = buildVariables({ answers, composition });
   if (variables.errors.length > 0) {
@@ -235,8 +269,24 @@ export async function main(argv = process.argv.slice(2)) {
   const substituted = substituteInTree(root, variables.map, { skipDirs });
   console.log(`   ✍️  precision substitution: ${substituted.changed.length} file(s) customized`);
 
+  const tokenViolations = scanRemainingTokens(root, { skipDirs });
+  if (tokenViolations.length > 0) {
+    console.error('\n❌ Un-interpolated template tokens detected after variable substitution:');
+    for (const v of tokenViolations) {
+      console.error(`   - ${v.file}:${v.line} → ${v.token}`);
+    }
+    return 1;
+  }
+
   const postHooks = await runHooks(composition, 'post', hookContext);
   for (const hook of postHooks) console.log(`   🔧 post-init hook: ${hook}`);
+
+  if (flags.addService || flags.removeService) {
+    const add = parseServiceList(flags.addService);
+    const remove = parseServiceList(flags.removeService);
+    const targetAppPath = flags.appPath || composition.archetypes[0]?.effectiveAppPath || 'apps/web';
+    applyServiceOverlays(root, targetAppPath, { add, remove });
+  }
 
   const repos = setupDualRepo({ root, composition, answers });
 

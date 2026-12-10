@@ -82,6 +82,7 @@ Tidal is an autonomous agent operating system engineered for enterprise telemetr
       const result = importExternalBrand(sourceDir, targetDir);
 
       expect(result.success).toBe(true);
+      if (!result.success) throw new Error(`Brand import failed: ${result.error}`);
       expect(result.blueprintPath).toBe(path.join(targetDir, 'docs', 'brand', 'BRAND-BLUEPRINT.md'));
       expect(result.tokensPath).toBe(path.join(targetDir, 'docs', 'brand', 'brand-tokens.json'));
 
@@ -127,6 +128,7 @@ Tidal is an autonomous agent operating system engineered for enterprise telemetr
       const result = importExternalBrand(sourceDir, targetDir);
 
       expect(result.success).toBe(true);
+      if (!result.success) throw new Error(`Brand import failed: ${result.error}`);
       expect(existsSync(result.tokensPath)).toBe(true);
 
       const writtenTokens = JSON.parse(readFileSync(result.tokensPath, 'utf8'));
@@ -144,6 +146,7 @@ Tidal is an autonomous agent operating system engineered for enterprise telemetr
 
       const result = importExternalBrand(tokenPath, targetDir);
       expect(result.success).toBe(true);
+      if (!result.success) throw new Error(`Brand import failed: ${result.error}`);
       expect(existsSync(result.tokensPath)).toBe(true);
 
       const writtenTokens = JSON.parse(readFileSync(result.tokensPath, 'utf8'));
@@ -170,6 +173,7 @@ Tidal is an autonomous agent operating system engineered for enterprise telemetr
 
       const result = importExternalBrand(sourceDir, targetDir);
       expect(result.success).toBe(true);
+      if (!result.success) throw new Error(`Brand import failed: ${result.error}`);
 
       const tokens = JSON.parse(readFileSync(result.tokensPath, 'utf8'));
 
@@ -189,6 +193,7 @@ Tidal is an autonomous agent operating system engineered for enterprise telemetr
     it('returns error when source path does not exist', () => {
       const result = importExternalBrand(path.join(sourceDir, 'nonexistent-path'), targetDir);
       expect(result.success).toBe(false);
+      if (result.success) throw new Error('Expected brand import to fail for a missing source path');
       expect(result.error).toBeDefined();
     });
   });

@@ -1,19 +1,24 @@
 ---
 activation: on-demand
+paths:
+  - ".shiftstone/**"
+  - ".agents/**"
+  - "AGENTS.md"
+  - "evals/**"
 ---
 
 # {{PROJECT_NAME}} — Harness-as-Code Governance (B11)
 
 The **harness** — `AGENTS.md` and the IDE shims, `.shiftstone/static-rules/`,
 `.shiftstone/path-scoped-rules/`, `evals/`, and skills
-(`.agents/skills/` + `packs/<pack>/skills/`) — is production infrastructure,
-not notes. It is PR-reviewed, versioned, and has named owners (Osmani 06,
-leader rec #1/#5).
+(`.agents/skills/` + `.shiftstone/packs/<pack>/skills/`) — is production
+infrastructure, not notes. It is PR-reviewed, versioned, and has named owners
+(Osmani 06, leader rec #1/#5).
 
 1. **Pull request with checklist.** Harness files change only via PR. The PR
    description (or, in a solo repo, the commit body) must tick:
-   - [ ] `pnpm parity` and `pnpm typecheck && pnpm test` pass
-   - [ ] `pnpm manifest` re-run if any skill changed (manifest + AGENTS.md index are generated)
+   - [ ] `npm run parity` and `pnpm -C .shiftstone typecheck && pnpm -C .shiftstone test` pass
+   - [ ] `npm run manifest` re-run if any skill changed (manifest + AGENTS.md index are generated)
    - [ ] Why this harness change is needed (one sentence)
    - [ ] Evidence: the gate, test, or eval that proves it behaves as claimed
 2. **Named owners.** `CODEOWNERS` (repo root) names the maintainer for every

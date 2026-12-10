@@ -183,9 +183,10 @@ export function substituteInTree(root, placeholders, options = {}) {
   const walk = (dir) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name);
+      const rel = path.relative(root, full).replace(/\\/g, '/');
       if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) {
-        if (skipDirs.has(entry.name)) continue;
+        if (skipDirs.has(entry.name) || skipDirs.has(rel)) continue;
         walk(full);
         continue;
       }
@@ -199,13 +200,64 @@ export function substituteInTree(root, placeholders, options = {}) {
       }
       if (content !== raw) {
         writeFileSync(full, content, 'utf8');
-        changed.push(path.relative(root, full).replace(/\\/g, '/'));
+        changed.push(rel);
       }
     }
   };
 
   if (existsSync(root)) walk(root);
   return { changed, scanned };
+}
+
+const INTENTIONAL_TEMPLATE_PREFIXES = [
+  '.shiftstone/packs/',
+  '.shiftstone/tests/',
+  '.shiftstone/init/',
+  '.shiftstone/scripts/',
+  '.agents/skills/',
+  'frameworks/',
+];
+const INTENTIONAL_TEMPLATE_FILES = new Set(['CONTRIBUTING.md']);
+
+/**
+ * Recursively scan substituted files for un-interpolated `{{TOKEN}}`
+ * placeholders, excluding intentional template directories.
+ *
+ * @param {string} root
+ * @param {{ skipDirs?: Set<string> }} [options]
+ * @returns {Array<{ file: string, line: number, token: string }>}
+ */
+export function scanRemainingTokens(root, options = {}) {
+  const skipDirs = options.skipDirs ?? DEFAULT_SKIP_DIRS;
+  const violations = [];
+
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      const rel = path.relative(root, full).replace(/\\/g, '/');
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        if (skipDirs.has(entry.name) || skipDirs.has(rel)) continue;
+        if (INTENTIONAL_TEMPLATE_PREFIXES.some((prefix) => `${rel}/`.startsWith(prefix))) continue;
+        walk(full);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      if (INTENTIONAL_TEMPLATE_FILES.has(rel)) continue;
+      if (!TEXT_EXTENSIONS.has(path.extname(entry.name))) continue;
+      const lines = readFileSync(full, 'utf8').split(/\r?\n/);
+      lines.forEach((lineText, idx) => {
+        const matches = lineText.match(PLACEHOLDER);
+        if (!matches) return;
+        for (const token of matches) {
+          violations.push({ file: rel, line: idx + 1, token });
+        }
+      });
+    }
+  };
+
+  if (existsSync(root)) walk(root);
+  return violations;
 }
 
 /** Guard against substituting into a symlinked tree (defensive). */

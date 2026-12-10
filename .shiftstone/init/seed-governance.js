@@ -364,41 +364,65 @@ function findBacklogSeed(composition) {
 }
 
 /**
- * Archetype-aware backlog composition (LOCK-B3): purge phase directories
- * and the composed MOC belonging to a previously composed archetype, then
- * compose docs/backlog/ from the active pack's seed — or the generic
- * three-phase template when no active pack ships one. Governance indexes
- * are regenerated so `governance/index.js --check` stays green.
+ * Renders the pending-synthesis Backlog Map of Content (MOC.md).
+ * Step 9 Phase 4 (`/ss-backlog`) replaces this placeholder with PRD-grounded user story task cards.
  */
-async function composeBacklog(root, composition) {
+function renderPendingSynthesisMoc(today) {
+  return `---
+title: "Backlog Map of Content"
+status: "pending-synthesis"
+type: "overview"
+tags: ["backlog", "moc", "roadmap", "pending-synthesis"]
+lastUpdated: "${today}"
+component: "core"
+---
+
+# Backlog Map of Content (MOC)
+
+> **Status:** \`pending-synthesis\` — Awaiting Step 9 Phase 4 (\`/ss-backlog\`) decomposition from \`docs/bible/PRD/\`.
+
+This Map of Content serves as the single source of truth for the {{PROJECT_NAME}} roadmap and task hierarchy. Tasks are broken down into granular, small-scoped files to prevent AI context overload.
+
+---
+
+## Roadmap 📂
+
+*Pending synthesis by \`/ss-backlog\` in Step 9 Phase 4 (capacity ceiling: <= 12 tasks per sub-phase).*
+
+---
+
+## How to Work with this Backlog
+
+- Format: \`- [ ] **[Priority]** Task Description\` (where Priority is \`[P1]\`, \`[P2]\`, or \`[P3]\`).
+- \`[ ]\` → \`[/]\` when work starts; \`[/]\` → \`[x]\` **only** after \`/ss-verify <task-id>\` returns a Checker verdict ≥ 0.8.
+- No active backlog file should exceed **12 unresolved tasks** — run \`/ss-backlog-sync\` to split.
+`;
+}
+
+/**
+ * PRD-grounded backlog initialization (REQ-13, AC-U13-01):
+ * Purges any previously composed phase directories and `MOC.md`, and initializes
+ * `docs/backlog/MOC.md` marked `pending-synthesis` without copying static SaaS
+ * seed phase folders. Step 9 Phase 4 (`/ss-backlog`) synthesizes real domain tasks.
+ */
+async function composeBacklog(root, _composition) {
   const backlogDir = path.join(root, 'docs', 'backlog');
   mkdirSync(backlogDir, { recursive: true });
 
-  const seed = findBacklogSeed(composition);
-  const keep = new Set(seed ? readdirSync(seed.dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name) : []);
   const purged = [];
   for (const entry of readdirSync(backlogDir, { withFileTypes: true })) {
     const isComposed =
-      (entry.isDirectory() && /^Phase \d+ - /.test(entry.name) && !keep.has(entry.name)) ||
+      (entry.isDirectory() && /^Phase \d+ - /.test(entry.name)) ||
       (entry.isFile() && entry.name === 'MOC.md');
     if (!isComposed) continue;
     rmSync(path.join(backlogDir, entry.name), { recursive: true, force: true });
     purged.push(entry.isDirectory() ? `${entry.name}/` : entry.name);
   }
 
-  if (seed) {
-    cpSync(seed.dir, backlogDir, { recursive: true });
-  } else {
-    const today = new Date().toISOString().slice(0, 10);
-    for (const phase of GENERIC_BACKLOG_PHASES) {
-      const dir = path.join(backlogDir, phase.dir);
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(path.join(dir, phase.file), renderGenericTaskFile(phase, today), 'utf8');
-    }
-    writeFileSync(path.join(backlogDir, 'MOC.md'), renderGenericMoc(today), 'utf8');
-  }
+  const today = new Date().toISOString().slice(0, 10);
+  writeFileSync(path.join(backlogDir, 'MOC.md'), renderPendingSynthesisMoc(today), 'utf8');
   await generateAll(backlogDir);
-  return { purged, source: seed ? `pack:${seed.pack}` : 'generic-template' };
+  return { purged, source: 'pending-synthesis' };
 }
 
 /** Monorepo workspace files from the primary archetype's spec (section 5.4). */

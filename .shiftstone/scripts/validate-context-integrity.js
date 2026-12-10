@@ -17,6 +17,8 @@ import { parse as parseYaml } from 'yaml';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
+const GLOB_META = /[*?[\]{}]/;
+
 export function globToRegex(glob) {
   let norm = glob.replace(/\\/g, '/');
   // Escape regex special chars except *
@@ -32,44 +34,74 @@ export function globToRegex(glob) {
   return new RegExp(`^${norm}$`, 'i');
 }
 
-export function findFilesMatching(rootDir, globPattern) {
-  const normGlob = globPattern.replace(/\\/g, '/');
-  const regex = globToRegex(normGlob);
-  const matched = [];
-
-  // If glob is a specific file, check direct existence
-  const directPath = path.join(rootDir, normGlob);
-  if (existsSync(directPath) && statSync(directPath).isFile()) {
-    return [normGlob];
+/**
+ * Leading directory portion of a glob that contains no metacharacters: the segments before the
+ * first one holding glob syntax (or the filename itself). Lets one tree listing answer every
+ * pattern without re-walking the workspace, which used to dominate runtime on the live repository.
+ */
+function staticPrefix(glob) {
+  const segs = glob.split('/');
+  const dirs = [];
+  for (let i = 0; i < segs.length; i += 1) {
+    if (GLOB_META.test(segs[i]) || i === segs.length - 1) break;
+    dirs.push(segs[i]);
   }
+  return dirs.length > 0 ? `${dirs.join('/')}/` : '';
+}
 
-  // Walk directory
-  function walk(currentDir, currentRel) {
-    if (!existsSync(currentDir)) return;
-    const entries = readdirSync(currentDir, { withFileTypes: true });
+/** One iterative traversal of `rootDir` (node_modules and .git pruned) as posix relative paths. */
+export function listWorkspaceFiles(rootDir) {
+  const files = [];
+  const stack = [['', rootDir]];
+  while (stack.length > 0) {
+    const [rel, abs] = stack.pop();
+    let entries;
+    try {
+      entries = readdirSync(abs, { withFileTypes: true });
+    } catch {
+      continue;
+    }
     for (const entry of entries) {
-      const rel = currentRel ? `${currentRel}/${entry.name}` : entry.name;
-      const full = path.join(currentDir, entry.name);
+      const childRel = rel ? `${rel}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
-        // Skip node_modules and .git
         if (entry.name === 'node_modules' || entry.name === '.git') continue;
-        walk(full, rel);
+        stack.push([childRel, path.join(abs, entry.name)]);
       } else if (entry.isFile()) {
-        if (regex.test(rel)) {
-          matched.push(rel);
-        }
+        files.push(childRel);
       }
     }
   }
+  return files;
+}
 
-  walk(rootDir, '');
-  return matched;
+/**
+ * @param {string} rootDir
+ * @param {string} globPattern
+ * @param {string[]} [fileList] pre-computed tree for `rootDir`; walked on demand when omitted
+ * @returns {string[]} matching posix relative paths
+ */
+export function findFilesMatching(rootDir, globPattern, fileList) {
+  const normGlob = globPattern.replace(/\\/g, '/');
+
+  // If glob is a specific file, check direct existence
+  const directPath = path.join(rootDir, normGlob);
+  if (!GLOB_META.test(normGlob) && existsSync(directPath) && statSync(directPath).isFile()) {
+    return [normGlob];
+  }
+
+  const prefix = staticPrefix(normGlob);
+  const regex = globToRegex(normGlob);
+  return (fileList || listWorkspaceFiles(rootDir)).filter(
+    (rel) => rel.startsWith(prefix) && regex.test(rel),
+  );
 }
 
 export function validateContextIntegrity(options = {}) {
   const root = options.root ? path.resolve(options.root) : ROOT;
   const violations = [];
   let filesScanned = 0;
+  // Single traversal shared by every target pattern (the live tree is ~83k files).
+  const tree = listWorkspaceFiles(root);
 
   // 1. Load context-integrity-rules.yaml
   const rulesPath = path.join(root, '.shiftstone', 'governance', 'context-integrity-rules.yaml');
@@ -90,10 +122,18 @@ export function validateContextIntegrity(options = {}) {
     for (const rule of integrityRules.contradictionPairs) {
       const allFiles = new Set();
       for (const targetGlob of rule.targets || []) {
-        for (const matchedFile of findFilesMatching(root, targetGlob)) {
+        for (const matchedFile of findFilesMatching(root, targetGlob, tree)) {
           allFiles.add(matchedFile);
         }
       }
+
+      // Compile once per rule instead of once per (rule, file) pair.
+      const compiled = (pats) => (pats || []).map((pat) => ({
+        source: pat,
+        regex: new RegExp(pat.replace(/^\(\?i\)/, ''), pat.startsWith('(?i)') ? 'i' : ''),
+      }));
+      const allowed = compiled(rule.allowedPatterns);
+      const forbidden = compiled(rule.forbiddenPatterns);
 
       for (const fileRel of allFiles) {
         filesScanned++;
@@ -102,20 +142,16 @@ export function validateContextIntegrity(options = {}) {
         const content = readFileSync(absPath, 'utf8');
 
         // Check if content matches any allowed pattern that exempts it
-        const hasAllowed = (rule.allowedPatterns || []).some((pat) =>
-          new RegExp(pat.replace(/^\(\?i\)/, ''), pat.startsWith('(?i)') ? 'i' : '').test(content),
-        );
-        if (hasAllowed) continue;
+        if (allowed.some(({ regex }) => regex.test(content))) continue;
 
-        for (const pat of rule.forbiddenPatterns || []) {
-          const regex = new RegExp(pat.replace(/^\(\?i\)/, ''), pat.startsWith('(?i)') ? 'i' : '');
+        for (const { source, regex } of forbidden) {
           if (regex.test(content)) {
             violations.push({
               code: 'CONTRADICTION_DETECTED',
               ruleId: rule.id,
               file: fileRel,
-              pattern: pat,
-              message: `${rule.message} (matched: ${pat} in ${fileRel})`,
+              pattern: source,
+              message: `${rule.message} (matched: ${source} in ${fileRel})`,
             });
           }
         }
@@ -128,10 +164,17 @@ export function validateContextIntegrity(options = {}) {
     const decoupling = integrityRules.coreStackDecoupling;
     const allCoreFiles = new Set();
     for (const targetGlob of decoupling.targets || []) {
-      for (const matched of findFilesMatching(root, targetGlob)) {
+      for (const matched of findFilesMatching(root, targetGlob, tree)) {
         allCoreFiles.add(matched);
       }
     }
+
+    // Compile the term patterns once, not per core file.
+    const termPatterns = (decoupling.forbiddenStackTerms || []).map((item) => ({
+      item,
+      // Word boundary or hyphen-boundary check
+      regex: new RegExp(`\\b${item.term}\\b`, 'i'),
+    }));
 
     for (const fileRel of allCoreFiles) {
       filesScanned++;
@@ -139,9 +182,7 @@ export function validateContextIntegrity(options = {}) {
       if (!existsSync(absPath)) continue;
       const content = readFileSync(absPath, 'utf8');
 
-      for (const item of decoupling.forbiddenStackTerms || []) {
-        // Word boundary or hyphen-boundary check
-        const regex = new RegExp(`\\b${item.term}\\b`, 'i');
+      for (const { item, regex } of termPatterns) {
         if (regex.test(content)) {
           violations.push({
             code: 'STACK_LEAK_DETECTED',
@@ -187,26 +228,30 @@ export function validateContextIntegrity(options = {}) {
 
       const packTargetFiles = new Set();
       for (const targetGlob of scanTargets) {
-        for (const matched of findFilesMatching(root, targetGlob)) {
+        for (const matched of findFilesMatching(root, targetGlob, tree)) {
           packTargetFiles.add(matched);
         }
       }
+
+      // Compile per pack, and split each file once rather than once per directive.
+      const directives = forbiddenDirectives.map((directive) => ({
+        directive,
+        regex: new RegExp(directive.pattern, 'i'),
+        allowedRegex: directive.allowedPattern ? new RegExp(directive.allowedPattern, 'i') : null,
+      }));
 
       for (const fileRel of packTargetFiles) {
         filesScanned++;
         const absPath = path.join(root, fileRel);
         if (!existsSync(absPath)) continue;
-        const content = readFileSync(absPath, 'utf8');
+        const lines = readFileSync(absPath, 'utf8').split(/\r?\n/);
 
-        for (const directive of forbiddenDirectives) {
-          const regex = new RegExp(directive.pattern, 'i');
-          const lines = content.split(/\r?\n/);
-
+        for (const { directive, regex, allowedRegex } of directives) {
           for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
             const line = lines[lineIdx];
             if (regex.test(line)) {
               const window = `${lines[lineIdx - 1] || ''} ${line} ${lines[lineIdx + 1] || ''}`;
-              if (directive.allowedPattern && new RegExp(directive.allowedPattern, 'i').test(window)) {
+              if (allowedRegex && allowedRegex.test(window)) {
                 continue;
               }
               violations.push({

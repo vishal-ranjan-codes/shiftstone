@@ -2,20 +2,19 @@
 activation: always
 ---
 
-# {{PROJECT_NAME}} — Verification Rules (Layer 0, always on)
+# {{PROJECT_NAME}} — Verification Rules (Always On)
 
-The Two-Gear Verification boundary, enforced by `/ss-verify` and the loop harness.
+Two-Gear Verification enforced by `/ss-verify` and `.shiftstone/scripts/plan.js`:
 
-1. **Inner gear (~80% of work):** routine edits verify locally on the 4-tier ladder (LOCK-A3). Climb only as far as the change demands:
-   - **Tier 1 — while editing:** the single test file you touched, or `npm run test:changed`.
-   - **Tier 2 — component done:** the targeted validator for that surface (`validate:budgets`, `validate:plans`, `validate:decisions`, `validate:lenses`, …) plus `pnpm -C .shiftstone typecheck`; `npm run test:harness` for loop-harness changes.
-   - **Tier 3 — pre-commit:** `npm run parity:lab` (or `npm run parity:framework` when the child moved).
-   - **Tier 4 — pre-push, strictly once:** `npm run validate:all`. Never inside an edit loop.
-
-   `npm run test:unit` is the default fast gate between Tier 1 and Tier 3. `npm test` is the full suite — a seal-time check, not a per-edit one.
-2. **Outer gear (mandatory):** tasks move `[/]` → `[x]` only with Checker score ≥ 80 (`/ss-verify`). `/ss-push`, `/ss-deploy`, `/ss-new-migration`, and `/ss-sync-bible` doc edits clear the same ≥ 0.8 Checker gate and require outer gate sign-off first.
-3. **Maker ≠ Checker.** Checker subagent runs in a disjoint context; the agent producing work never approves it. `--strict` uses an alternate model family.
-4. **Protected Actions & Terminal States:** Level 5 actions (destructive migrations, RLS changes, secrets, deploys) require `protected-action-approval/v1` in `.shiftstone/governance/approvals/`. Missing approval or superseded input halts as `blocked` (mechanical); architectural trade-offs halt as `escalated` (judgment).
-5. **Loops verify every turn.** Specs declare true ladder level (L1–L5) with grounded checks, budget brakes, and terminal states.
-6. **Evidence over confidence.** Unverified claims without command output, test result, or checker verdict are refused.
-7. **Tests and evals before code (red first)** — enforced mechanically by the red-before proof (A1): a check that never failed pre-mutation is refused.
+1. **Inner Gear (~80% of edits):** verify at the lowest sufficient rung of the canonical `L1–L5` ladder:
+   - `L1` Deterministic: targeted file/unit test (`npm run test:changed`), lint, typecheck (`pnpm -C .shiftstone typecheck`).
+   - `L1.5+` Anti-Gaming: `node .shiftstone/scripts/check-anti-gaming.js` (zero skipped/weakened assertions).
+   - `L2/L2+` Schema/Budget & High-Risk Mutation: targeted validators (`validate:budgets`, `validate:plans`, `validate:decisions`) and diff-scoped mutation on `high` risk.
+   - `L3` Field Truth & Holdouts: `npm run parity:lab` + unexposed holdout checks.
+   - `L4` Risk-Adaptive Judge: `fast-diff` for `low`/`standard` (`<= 150` LOC); `frontier-disjoint` Checker for `high`/suite-end (`Gate A` zero-tolerance + `Gate B >= 80`).
+   - `L5` Human Sign-Off & HEC Calibration: required for `protected-action-approval/v1` and `/ss-verify` `[x]` closure.
+2. **Outer Gate & Doc Edits:** `/ss-push`, `/ss-deploy`, `/ss-new-migration`, and `/ss-sync-bible` doc edits clear the same ≥ 0.8 Checker gate.
+3. **Risk-Scoped TDD & Brakes:** Tests and evals before code (red first) for `high`-risk `strict` phases; `verify-after` permitted for `standard` docs/config. Max 2 remediation retries (`OrchestrationBrakes`).
+4. **Evidence Over Confidence:** Passing checks collapse to 1 receipt line; failing checks preserve bounded raw error excerpts. Unverified claims are refused.
+5. **Iteration Cadence:** Per unit run only the affected slice (`pnpm -C .shiftstone exec vitest run <file>` + `typecheck`). Level-3 gates (full engine suite, `test:framework`, `validate:all`) are the **seal** precondition — once, never after each edit. `verify --check <id>` runs one gate; `seal --dry-run` reports sealability. Commit each green unit so `test:changed` can narrow.
+6. **Shell Discipline:** Never redirect into the file you read. Capture `${PIPESTATUS[0]}`, not the pipe's status. One temp log path per run. No glob patterns in block comments.

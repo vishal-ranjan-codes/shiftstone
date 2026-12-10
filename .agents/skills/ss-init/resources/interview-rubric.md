@@ -103,9 +103,16 @@ Use these three diverse archetypes for analogies and illustrative examples acros
   - User undecided $\rightarrow$ Dispatch `/ss-brand-naming` to present 4–6 Placek-vetted candidates with live collision checks.
 - **Checkpoint:** Save Brand name to `context_data`.
 
-### Gate 5: Tech Stack & Third-Party Services Confirmation
-- **Prompt:** "Confirming technical foundations: Stack Archetype, Package Manager, and Third-Party Integrations (payments, email, AI)?"
-- **Elicitation:**
-  - Archetype confirmation (e.g. configured flagship pack).
-  - Third-party integrations (Stripe, Resend, Supabase, Cloudflare Workers).
-- **Checkpoint:** Save stack choices to `context_data`.
+### Gate 5: Tech Stack & Third-Party Services Confirmation (4-Layer Stack Model)
+- **Prompt:** "Confirming technical foundations: Stack Archetype (Layer 1), Database/Auth (Layer 2), Third-Party Integrations (Layer 3), and Hosting/Storage (Layer 4)?"
+- **4-Layer Stack Mapping Heuristics:**
+  - **Layer 1 (`coreArchetype`):** Primary runtime & framework (`rr8-supabase-cf`, `nextjs-prisma-pg`, `sveltekit-supabase`, `fastapi-pg`, `go-chi-postgres`, `expo-react-native`).
+  - **Layer 2 (Data & Auth):** Managed DB/Auth (`supabase-postgres`, `drizzle`, `prisma`, `pg`).
+  - **Layer 3 (Gateways & AI):** Payments (`stripe`, `dodopayments`, `razorpay`), Email (`resend`), Queues (`qstash`), AI (`byok-ai`).
+  - **Layer 4 (Edge & Storage):** Hosting (`cloudflare-workers`), Object Storage (`cloudflare-r2`), Scheduled Jobs (`cloudflare-cron`).
+- **Edge-Case Routing:**
+  - *Non-technical founder:* Default to Layer 1 flagship (`rr8-supabase-cf`) + auto-map mentioned capabilities to Layer 2–4 add-ons.
+  - *Full PRD paste:* Extract stack & services from `trait_matrix.integrations` and confirm in one turn.
+  - *Custom local `--starter-path`:* Pass `--starter-path=<dir>` to bypass remote git clone while retaining L2 verification.
+  - *Existing monorepo:* Preserve root configs while unconditionally ingesting Layer 1 starter into `apps/web/`.
+- **Checkpoint:** Save stack choices (`coreArchetype`, `services`, `packageManager`) to `context_data`.

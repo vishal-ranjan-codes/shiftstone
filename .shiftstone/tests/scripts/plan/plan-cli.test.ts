@@ -449,4 +449,88 @@ describe('Unit U9 — Plan CLI Orchestrator & README Span Renderer (REQ-09)', ()
     expect(attempt1.approvalRefs.length).toBeGreaterThanOrEqual(1);
     expect(attempt1.approvalRefs[0].path).toBe('.shiftstone/governance/approvals/APR-20261030-999.json');
   });
+
+  it('TS-U4-01 (L2): verify without --check executes all automated checks and writes digest-bound receipts', () => {
+    const { root, suite } = makeSyntheticSuite(1);
+    const manifestPath = path.join(root, `${suite}/plan-manifest.json`);
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    manifest.phases[0].checks.push({
+      id: 'check-2',
+      acceptanceIds: ['AC-U1-01'],
+      level: 1,
+      kind: 'automated',
+      required: true,
+      regressionFor: [],
+      sourcePaths: ['source.txt'],
+      environmentKeys: ['node-version'],
+      runner: {
+        executable: 'node',
+        args: ['-e', 'process.exit(0)'],
+        cwd: '.',
+      },
+    });
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+
+    const code = runCli(['node', 'plan.js', 'verify', suite, '--phase', 'P1'], root);
+    expect(code).toBe(0);
+
+    const checksDir = path.join(root, `${suite}/output/checks`);
+    const r1Path = path.join(checksDir, 'P1-check-1.json');
+    const r2Path = path.join(checksDir, 'P1-check-2.json');
+    expect(fs.existsSync(r1Path)).toBe(true);
+    expect(fs.existsSync(r2Path)).toBe(true);
+
+    const r1 = JSON.parse(fs.readFileSync(r1Path, 'utf8'));
+    const r2 = JSON.parse(fs.readFileSync(r2Path, 'utf8'));
+    expect(r1.checkId).toBe('check-1');
+    expect(r1.result).toBe('passed');
+    expect(r1.exitCode).toBe(0);
+    expect(r1.sourceDigest).toBeTruthy();
+    expect(r1.environmentDigest).toBeTruthy();
+    expect(r2.checkId).toBe('check-2');
+    expect(r2.result).toBe('passed');
+  });
+
+  it('TS-U5-01 (L2): begin -> verify -> approve -> scaffold-facts -> close succeeds on first call', () => {
+    const { root, suite } = makeSyntheticSuite(1);
+
+    const unit1Path = path.join(root, `${suite}/plan-units/U1.json`);
+    const unit1 = JSON.parse(fs.readFileSync(unit1Path, 'utf8'));
+    unit1.targetFiles = ['.shiftstone/governance/rules.md'];
+    fs.writeFileSync(unit1Path, JSON.stringify(unit1, null, 2) + '\n');
+
+    const manifestPath = path.join(root, `${suite}/plan-manifest.json`);
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    manifest.phases[0].sourcePaths = ['.shiftstone/governance/rules.md'];
+    manifest.phases[0].checks[0].sourcePaths = ['.shiftstone/governance/rules.md'];
+    manifest.phases[0].requiredReview = false;
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+
+    write(root, '.shiftstone/governance/rules.md', '# Initial rules\n');
+
+    expect(runCli(['node', 'plan.js', 'begin', suite, '--phase', 'P1'], root)).toBe(0);
+
+    write(root, '.shiftstone/governance/rules.md', '# Updated rules\n');
+
+    expect(runCli(['node', 'plan.js', 'verify', suite, '--phase', 'P1'], root)).toBe(0);
+    expect(
+      runCli(
+        ['node', 'plan.js', 'approve', suite, '--phase', 'P1', '--actor', 'human', '--reason', 'Explicit user approval in chat'],
+        root
+      )
+    ).toBe(0);
+
+    const factsOut = `${suite}/output/p1-facts.json`;
+    expect(
+      runCli(['node', 'plan.js', 'scaffold-facts', suite, '--phase', 'P1', '--out', factsOut], root)
+    ).toBe(0);
+
+    const scaffolded = JSON.parse(fs.readFileSync(path.join(root, factsOut), 'utf8'));
+    expect(scaffolded.checks.length).toBe(1);
+    expect(scaffolded.checks[0].result).toBe('passed');
+    expect(scaffolded.changes.some((c: any) => c.path === '.shiftstone/governance/rules.md' && c.unitIds.includes('U1'))).toBe(true);
+    expect(scaffolded.approvalRefs.length).toBeGreaterThanOrEqual(1);
+
+    expect(runCli(['node', 'plan.js', 'close', suite, '--phase', 'P1', '--facts', factsOut], root)).toBe(0);
+  });
 });

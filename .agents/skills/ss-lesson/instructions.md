@@ -1,16 +1,16 @@
-# ss-lesson — Rule Accumulation & Learning Record Guide
+# ss-lesson — Rule Accumulation & 4-Tier OpenAI Ratchet Guide
 
-Procedure for turning agent mistakes and hard-won insights into persistent learning records and approved static rules.
+Procedure for turning agent mistakes and hard-won insights into mechanical ratchets, verified learning records, and budget-compliant steering rules.
 
 ---
 
 ## Iron Law
 
-1. **Human Approval Gate:** ⛔ STOP — An agent must NEVER append rules to `.shiftstone/static-rules/` or promote lessons to `docs/bible/` without explicit human sign-off.
-2. **Evidence-Grounded Learning:** Every lesson MUST cite concrete evidence: commit hash, file:line, failing test output, or regression description. No hypothetical rules without proof.
-3. **Budget Ceiling Compliance:** Rules added to static context must never violate context ceilings (`AGENTS.md <= 60 lines`, static rules `<= 120 lines`, cumulative budget `<= 3,000 tokens`). If budget is full, compress or generalize existing rules.
-4. **Physical Disk Output Only:** Output learning records to `docs/reports/learning/` or proposed rule changes directly on disk. Never output to temporary IDE brain artifacts.
-5. **Proposal Promotion Pipeline (`UG-22`):** Validated learning records must proceed through the proposal-based promotion engine (`node .shiftstone/scripts/sync-bible-proposal.js`). A learning record is marked `promoted` only when an approved proposal is applied with `promotedByProposalId`.
+1. **Human Approval Gate:** ⛔ STOP — Never append rules to `.shiftstone/static-rules/` or promote lessons to `docs/bible/` without explicit human sign-off.
+2. **4-Tier Ratchet Hierarchy (`HR-2`):** Always encode lessons at the **highest feasible tier** (Tier A → Tier B → Tier C → Tier D). Static prose (`Tier D`) is **BLOCKED** unless Tier A–C infeasibility is explicitly justified.
+3. **Evidence-Grounded Learning:** Every lesson MUST cite concrete disk evidence (commit hash, `file:line`, failing test output, or regression trace).
+4. **Layer 0+1 Budget Ceiling (`HR-1`):** Static context must stay within `AGENTS.md <= 60` lines / `<= 650` tokens, `.shiftstone/static-rules/ <= 4` files / `<= 1,400` tokens, and combined `<= 2,050` tokens (`node .shiftstone/scripts/check-rule-budget.js --ci`).
+5. **Physical Disk Output & Proposal Pipeline (`UG-22`):** Write learning records to `docs/reports/learning/` and promote SSOT changes via `node .shiftstone/scripts/sync-bible-proposal.js`.
 
 ---
 
@@ -18,70 +18,71 @@ Procedure for turning agent mistakes and hard-won insights into persistent learn
 
 | Excuse / Rationalization | Reality & Anti-Bypass Rule |
 |---|---|
-| *"I'll add the rule directly to global.md without asking."* | **Forbidden.** Static context is high-leverage and always-on. Unreviewed rules cause prompt pollution and steering conflicts. |
-| *"The static budget is full, but this one extra rule won't hurt."* | **Forbidden.** `validate-context-budgets.js` will fail CI. Compress or consolidate older lessons to make space. |
-| *"I don't need evidence because the mistake was obvious in chat."* | **Forbidden.** Rules without cited evidence cannot be audited and become obsolete baggage. |
-| *"I can mark status 'promoted' on a learning record by hand."* | **Forbidden (`UG-20`).** `validate-learning.js` rejects `status: promoted` without a valid `promotedByProposalId`. Use `sync-bible-proposal.js --apply`. |
+| *"I'll just add a quick prose bullet to `global.md` instead of writing a check or test."* | **Forbidden (Ratchet Violation).** Prose (`Tier D`) burns always-on Layer-1 tokens and decays. Build a Tier A linter, Tier B Vitest test, or Tier C Checker lens first. |
+| *"Tier A/B wouldn't catch this, trust me."* | **Forbidden without proof.** Record explicit infeasibility rationale for Tiers A–C in the learning record before proposing `<= 2` lines of Tier D prose. |
+| *"The Layer 0+1 budget is full, but one more rule won't hurt."* | **Forbidden.** `check-rule-budget.js --ci` fails CI above `2,050` tokens. Merge or compress existing rules first. |
+| *"I can mark status 'promoted' on a learning record by hand."* | **Forbidden (`UG-20`).** `validate-learning.js` rejects manual `promoted` status; use `sync-bible-proposal.js --apply`. |
+
+---
+
+## 4-Tier Ratchet Hierarchy (`HR-2`)
+
+When fixing a recurring failure, choose the lowest-numbered (strongest) tier that can deterministically prevent recurrence:
+
+| Tier | Mechanism | Where It Lives | Budget Cost |
+|---|---|---|---|
+| **Tier A (Preferred)** | **Mechanical Linter / Validator / CI Gate** (AST, schema, regex, or CLI invariant) | `.shiftstone/scripts/` | `0` Layer-0/1 prompt tokens |
+| **Tier B** | **Structural Vitest Test** (regression test asserting contract or boundary) | `.shiftstone/tests/` | `0` Layer-0/1 prompt tokens |
+| **Tier C** | **Disjoint Checker Lens** (evaluation criterion in `L4` review) | `.shiftstone/governance/lenses/` | Loaded only at `L4` review |
+| **Tier D (Last Resort)** | **Static Prose Rule (`<= 2` lines)** — blocked unless Tiers A–C are proven infeasible | `.shiftstone/path-scoped-rules/` or `static-rules/` | Consumes Layer-0/1 token cap |
 
 ---
 
 ## Lesson Lifecycle
 
-### Phase 1: Capture the Mistake & Evidence
-Document the failure event:
-- What happened (the exact erroneous action or hallucination).
-- Evidence (`file:line`, test failure output, git commit).
-- Why it violated intent.
-- Recurring cost if not prevented.
+### Phase 1: Capture Evidence & Triage Ratchet Tier
+- Document exact failure (`file:line`, test output, commit), root cause, and recurrence cost.
+- Evaluate Tier A → Tier B → Tier C feasibility before considering Tier D.
 
-### Phase 2: Draft the Learning Record
-1. Query existing learning records in `docs/reports/learning/` to avoid duplicates (Jaccard similarity threshold $< 0.70$).
-2. Draft a structured learning record (`learning-record/v1`):
-   - Category: `architecture | security | performance | testing | harness | pack-domain`.
-   - Root cause and distilled lesson.
-   - Status: `candidate` (or `validated` after review).
-   - Evidence paths (must exist on disk).
-   - Promotion targets (`docs/bible/*` or `.shiftstone/static-rules/*`).
-3. If proposing a static rule, draft at most 2 imperative lines:
+### Phase 2: Draft Learning Record & Ratchet Artifact
+1. Check existing records in `docs/reports/learning/` (`Jaccard < 0.70` deduplication).
+2. Draft `learning-record/v1` (`category`, `status: candidate`, disk `evidence` paths, `ratchetTier: A|B|C|D`, and explicit `infeasibilityJustification` if Tier D).
+3. If Tier D is justified, draft at most **2 imperative lines**:
    `**<Rule in one sentence>.** <Why / what it prevents (source: <task-id>)>`.
 
 ### Phase 3: Human Approval & Validation Gate
-- Present the evidence and drafted rule/record to the human developer.
+- Present the evidence, chosen Ratchet Tier, and drafted artifact to the human developer.
 - **⛔ STOP — Await explicit approval before saving.**
-- Verify with `node .shiftstone/scripts/validate-learning.js`.
+- Validate with `node .shiftstone/scripts/validate-learning.js` and (for Tier D) `node .shiftstone/scripts/check-rule-budget.js --ci`.
 
 ### Phase 4: SSOT Promotion via `/ss-sync-bible`
-1. Validated records in `docs/reports/learning/` feed into the proposal engine:
+1. Generate and review proposal:
    ```bash
    node .shiftstone/scripts/sync-bible-proposal.js --dry-run
    node .shiftstone/scripts/sync-bible-proposal.js
    ```
-2. On approved review, apply the proposal:
+2. Apply approved proposal (`status` → `"promoted"`):
    ```bash
    node .shiftstone/scripts/sync-bible-proposal.js --apply SYNC-YYYYMMDD-XXX --approval <approvalId>
    ```
-   This automatically transitions the learning record to `status: "promoted"` and populates `promotedByProposalId`.
-3. If appending to static rules, run budget check:
-   ```bash
-   node .shiftstone/scripts/validate-context-budgets.js
-   ```
-4. Run `pnpm parity` to verify zero violations.
+3. Run `node .shiftstone/scripts/check-rule-budget.js --ci` and `npm run parity:lab`.
 
 ---
 
 ## Verification Ladder
 
-- **L1 (Syntax):** JSON learning record conforms to `learning-record/v1` schema (`validate-learning.js`).
-- **L2 (Deduplication):** Jaccard token overlap against prior lessons is $< 0.70$.
-- **L3 (Budget Gate):** `node .shiftstone/scripts/validate-context-budgets.js` passes.
-- **L4 (Evidence Verification):** Disjoint check verifies cited evidence exists on disk.
-- **L5 (Proposal & Human Gate):** Promotion applied via `sync-bible-proposal.js` with human sign-off.
+- **L1 (Deterministic):** `validate-learning.js` confirms `learning-record/v1` schema and disk evidence paths.
+- **L1.5+ (Anti-Gaming):** Zero hand-marked `promoted` records; Tier D blocked if Tiers A–C are feasible without justification.
+- **L2 (Budget & Deduplication):** Jaccard overlap `< 0.70` and `check-rule-budget.js --ci` ($\le 2,050$ Layer 0+1 tokens) exit 0.
+- **L3 (Parity Gate):** `npm run parity:lab` passes zero duplication/broken-link errors.
+- **L4 (Checker Review):** Disjoint Checker verifies cited evidence and ratchet tier choice.
+- **L5 (Human Gate):** Explicit human approval and `sync-bible-proposal.js --apply` sign-off.
 
 ---
 
 ## Terminal States
 
-- `success`: Learning record recorded, proposal approved, and promoted to SSOT.
-- `no_op`: Mistake already covered by an existing rule or record.
-- `blocked`: Static rule budget full and compression refused.
-- `escalated`: Disputed rule causing conflicting steering behavior.
+- `success`: Ratchet artifact (Tier A–C or justified Tier D) and learning record validated and promoted.
+- `no_op`: Mistake already prevented by an existing validator, test, lens, or rule.
+- `blocked`: Layer 0+1 token budget (`2,050` tok) full or Tier D attempted without Tier A–C infeasibility proof.
+- `escalated`: Disputed ratchet tier or conflicting steering rules requiring human judgment.

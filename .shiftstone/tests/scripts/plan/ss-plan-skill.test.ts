@@ -73,4 +73,19 @@ describe('Unit U10 — Upgrade ss-plan Skill with 4 Operational Modes & Referenc
     expect(instrMd).toContain('Depth Parity Invariant');
     expect(instrMd).toContain('The Surgical Edit Rule');
   });
+
+  it('AC-U6-02 (REQ-06): phase-decomposition-guide and plan-manifest-template teach file-specific sourcePaths and newSourcePaths', () => {
+    const guideMd = fs.readFileSync(
+      path.join(SS_PLAN_DIR, 'resources/phase-decomposition-guide.md'),
+      'utf8'
+    );
+    const templateJson = fs.readFileSync(
+      path.join(SS_PLAN_DIR, 'resources/plan-manifest-template.json'),
+      'utf8'
+    );
+
+    expect(guideMd).toContain('newSourcePaths');
+    expect(guideMd).toContain('file-specific');
+    expect(templateJson).toContain('newSourcePaths');
+  });
 });

@@ -568,7 +568,39 @@ ${sc.outputs.map((out) => `  - path: ${out.path}\n    description: ${out.descrip
 }
 
 /**
+ * @typedef {Object} CertificationTrialSkip
+ * @property {string} trialId  Trial id derived from the `<F#>.trial.json` file name.
+ * @property {string} name     Trial name (mirrors `trialId`; factory manifests have no
+ *                             separate label until the trial file is parsed).
+ * @property {string} pack     Pack the trial belongs to — always an inactive one here.
+ * @property {string} status   Literal `'skipped'`.
+ * @property {string} reason   Why the trial did not run, e.g.
+ *                             `inactive pack: rr8-supabase-cf (active: fastapi-pg)`.
+ */
+
+/**
+ * @typedef {Object} CertificationTrialResults
+ * @property {Array<ReturnType<typeof runTrialT1>|ReturnType<typeof runTrialT2>|ReturnType<typeof runTrialT3>>} harness
+ *   T1–T3 results, present only when `suite` selects the harness family.
+ * @property {Array<ReturnType<typeof runFactoryTrial>>} factory
+ *   Factory results for active packs only; inactive-pack trials land in `skipped`.
+ * @property {CertificationTrialSkip[]} skipped
+ * @property {number} totalPassed
+ * @property {number} totalFailed
+ * @property {number} totalSkipped
+ */
+
+/**
  * Main Trials Orchestrator
+ * @param {Object} [options]
+ * @param {string} [options.root]        Workspace root; defaults to the hub checkout.
+ * @param {'all'|'harness'|'factory'} [options.suite] Trial family to run (default `'all'`).
+ * @param {string[]} [options.activePacks] Packs treated as active; resolved from
+ *                             `packs/_registry.yaml` when omitted.
+ * @param {string} [options.pack]        Single-pack shorthand for `activePacks`.
+ * @param {boolean} [options.record]     Set `false` to skip telemetry/trajectory writes.
+ * @returns {Promise<CertificationTrialResults>}
+ * @throws {Error} When `activePacks` names a pack absent from the packs registry.
  */
 export async function runCertificationTrials(options = {}) {
   const root = options.root ? path.resolve(options.root) : ROOT;

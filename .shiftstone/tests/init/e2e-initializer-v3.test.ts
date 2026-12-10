@@ -382,18 +382,43 @@ Stripe for billing, Resend for notification emails, and Supabase for real-time c
     expect(result.completedPhases.length).toBe(5);
   });
 
-  it('TS-U19-02 (L1): confirms zero engine drift between Parent Lab and Child Framework (DEC-014)', () => {
-    // Run sync-engine check script against live monorepo
-    const syncScript = path.join(REPO_ROOT, '.shiftstone', 'scripts', 'sync-engine.js');
-    expect(existsSync(syncScript)).toBe(true);
+  it.runIf(existsSync(path.join(REPO_ROOT, 'frameworks', 'shiftstone', '.shiftstone')))(
+    'TS-U19-02 (L1): confirms zero engine drift between Parent Lab and Child Framework (DEC-014)',
+    () => {
+      // Run sync-engine check script against live monorepo
+      const syncScript = path.join(REPO_ROOT, '.shiftstone', 'scripts', 'sync-engine.js');
+      expect(existsSync(syncScript)).toBe(true);
 
-    const checkOutput = execSync(`node "${syncScript}" --check`, {
+      const checkOutput = execSync(`node "${syncScript}" --check`, {
+        cwd: REPO_ROOT,
+        encoding: 'utf8',
+      });
+
+      expect(checkOutput).toContain('100% in sync');
+      expect(checkOutput).toContain('Files to create:     0');
+      expect(checkOutput).toContain('Files to update:     0');
+    },
+  );
+
+  it('TS-U15-01 (L1): ss-init instructions and interview-rubric document 4-Layer Stack Model, Day-1 plan, and L2.5 smoke gate within budgets', () => {
+    const budgetScript = path.join(REPO_ROOT, '.shiftstone', 'scripts', 'validate-context-budgets.js');
+    const budgetOut = execSync(`node "${budgetScript}"`, {
       cwd: REPO_ROOT,
       encoding: 'utf8',
     });
+    expect(budgetOut).toContain('All context budgets satisfy ShiftStone v2.1 ceilings');
 
-    expect(checkOutput).toContain('100% in sync');
-    expect(checkOutput).toContain('Files to create:     0');
-    expect(checkOutput).toContain('Files to update:     0');
+    const instructionsPath = path.join(REPO_ROOT, '.agents', 'skills', 'ss-init', 'instructions.md');
+    const rubricPath = path.join(REPO_ROOT, '.agents', 'skills', 'ss-init', 'resources', 'interview-rubric.md');
+    const instructions = readFileSync(instructionsPath, 'utf8');
+    const rubric = readFileSync(rubricPath, 'utf8');
+
+    expect(instructions.split(/\r?\n/).length).toBeLessThanOrEqual(450);
+    expect(instructions).toContain('4-Layer Stack Model');
+    expect(instructions).toContain('ss-new-migration');
+    expect(instructions).toContain('Day-1');
+    expect(instructions).toContain('L2.5');
+    expect(rubric).toContain('Layer 1');
+    expect(rubric).toContain('Layer 2');
   });
 });

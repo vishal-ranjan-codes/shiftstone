@@ -1,29 +1,63 @@
 import type { BrakeAttemptOptions, BrakeAttemptResult } from '../loop-runner/types.js';
 
+export interface BrakeAttemptRecord {
+  attempt: number;
+  exitCode: number;
+  diffHash?: string;
+  errorSignature?: string;
+  timestamp: string;
+}
+
+export interface ExtendedBrakeAttemptOptions extends BrakeAttemptOptions {
+  errorSignature?: string;
+}
+
+export interface ExtendedBrakeAttemptResult {
+  shouldRetry: boolean;
+  nextMode?: 'implement' | 'remediate';
+  trippedReason?: 'STAGNATION_DETECTED' | 'OSCILLATION_DETECTED' | 'CIRCUIT_BREAKER_TRIPPED';
+  error?: string;
+  diagnostics?: {
+    phaseId: string;
+    attempts: number;
+    lastDiffHash?: string;
+    lastErrorSignature?: string;
+    history: BrakeAttemptRecord[];
+  };
+}
+
 export interface OrchestrationBrakesOptions {
   maxRetries?: number;
+  initialAttempts?: Record<string, BrakeAttemptRecord[]>;
 }
 
 export class OrchestrationBrakes {
   readonly maxRetries: number;
-  private readonly attempts = new Map<string, Array<{
-    attempt: number;
-    exitCode: number;
-    diffHash?: string;
-    timestamp: string;
-  }>>();
+  private readonly attempts = new Map<string, BrakeAttemptRecord[]>();
 
   constructor(options: OrchestrationBrakesOptions = {}) {
-    this.maxRetries = options.maxRetries ?? 3;
+    this.maxRetries = options.maxRetries ?? 2;
+    if (options.initialAttempts) {
+      for (const [phaseId, history] of Object.entries(options.initialAttempts)) {
+        if (Array.isArray(history)) {
+          this.attempts.set(phaseId, history.map((item) => ({ ...item })));
+        }
+      }
+    }
   }
 
-  recordAttempt(phaseId: string, options: BrakeAttemptOptions): BrakeAttemptResult {
+  loadAttempts(phaseId: string, history: BrakeAttemptRecord[]): void {
+    this.attempts.set(phaseId, Array.isArray(history) ? history.map((item) => ({ ...item })) : []);
+  }
+
+  recordAttempt(phaseId: string, options: ExtendedBrakeAttemptOptions): ExtendedBrakeAttemptResult {
     const history = this.attempts.get(phaseId) || [];
     const attemptNum = history.length + 1;
-    const currentEntry = {
+    const currentEntry: BrakeAttemptRecord = {
       attempt: attemptNum,
       exitCode: options.exitCode,
       diffHash: options.diffHash,
+      errorSignature: options.errorSignature,
       timestamp: new Date().toISOString(),
     };
     history.push(currentEntry);
@@ -34,7 +68,7 @@ export class OrchestrationBrakes {
       return { shouldRetry: false };
     }
 
-    // AC-U6-02: Detect zero-progress loops (stagnation)
+    // Detect zero-progress stagnation (identical diffHash) or error oscillation (identical errorSignature)
     if (history.length >= 2) {
       const prev = history[history.length - 2];
       if (options.diffHash && prev.diffHash && options.diffHash === prev.diffHash) {
@@ -46,13 +80,35 @@ export class OrchestrationBrakes {
             phaseId,
             attempts: attemptNum,
             lastDiffHash: options.diffHash,
+            lastErrorSignature: options.errorSignature,
+            history: [...history],
+          },
+        };
+      }
+
+      const prev2 = history.length >= 3 ? history[history.length - 3] : null;
+      const repeatedError =
+        options.errorSignature &&
+        ((prev.errorSignature && options.errorSignature === prev.errorSignature) ||
+          (prev2?.errorSignature && options.errorSignature === prev2.errorSignature));
+
+      if (repeatedError) {
+        return {
+          shouldRetry: false,
+          trippedReason: 'OSCILLATION_DETECTED',
+          error: `Oscillation detected: repeat error signature "${options.errorSignature}" across attempts for phase "${phaseId}"`,
+          diagnostics: {
+            phaseId,
+            attempts: attemptNum,
+            lastDiffHash: options.diffHash,
+            lastErrorSignature: options.errorSignature,
             history: [...history],
           },
         };
       }
     }
 
-    // AC-U6-03: Enforce hard ceiling of maxRetries (default 3 retries, so > maxRetries trips)
+    // Enforce hard ceiling of maxRetries (default 2 retries, so > maxRetries trips)
     if (attemptNum > this.maxRetries) {
       return {
         shouldRetry: false,
@@ -62,23 +118,24 @@ export class OrchestrationBrakes {
           phaseId,
           attempts: attemptNum,
           lastDiffHash: options.diffHash,
+          lastErrorSignature: options.errorSignature,
           history: [...history],
         },
       };
     }
 
-    // AC-U6-01: Transition phase into remediate mode and trigger retry
+    // Transition phase into remediate mode and trigger retry
     return {
       shouldRetry: true,
       nextMode: 'remediate',
     };
   }
 
-  getAttempts(phaseId: string) {
+  getAttempts(phaseId: string): BrakeAttemptRecord[] {
     return this.attempts.get(phaseId) || [];
   }
 
-  reset(phaseId?: string) {
+  reset(phaseId?: string): void {
     if (phaseId) {
       this.attempts.delete(phaseId);
     } else {

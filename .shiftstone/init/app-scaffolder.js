@@ -22,6 +22,7 @@ import { syncApplicationStylesheet } from './brand-generator.js';
 export const KNOWN_SERVICES = {
   dodopayments: {
     name: 'Dodo Payments',
+    layer: 'gateway',
     packages: {
       '@dodopayments/dodopayments': '^1.0.0',
       standardwebhooks: '^1.0.0',
@@ -30,9 +31,11 @@ export const KNOWN_SERVICES = {
       'DODO_PAYMENTS_API_KEY',
       'DODO_PAYMENTS_WEBHOOK_SECRET',
     ],
+    templates: ['app/lib/payments/dodopayments.server.ts'],
   },
   'dodo-payments': {
     name: 'Dodo Payments',
+    layer: 'gateway',
     packages: {
       '@dodopayments/dodopayments': '^1.0.0',
       standardwebhooks: '^1.0.0',
@@ -41,9 +44,24 @@ export const KNOWN_SERVICES = {
       'DODO_PAYMENTS_API_KEY',
       'DODO_PAYMENTS_WEBHOOK_SECRET',
     ],
+    templates: ['app/lib/payments/dodopayments.server.ts'],
+  },
+  razorpay: {
+    name: 'Razorpay',
+    layer: 'gateway',
+    packages: {
+      razorpay: '^2.9.4',
+    },
+    envKeys: [
+      'RAZORPAY_KEY_ID',
+      'RAZORPAY_KEY_SECRET',
+      'RAZORPAY_WEBHOOK_SECRET',
+    ],
+    templates: ['app/lib/payments/razorpay.server.ts'],
   },
   qstash: {
     name: 'Upstash QStash',
+    layer: 'infrastructure',
     packages: {
       '@upstash/qstash': '^2.7.0',
     },
@@ -52,9 +70,11 @@ export const KNOWN_SERVICES = {
       'QSTASH_CURRENT_SIGNING_KEY',
       'QSTASH_NEXT_SIGNING_KEY',
     ],
+    templates: ['app/lib/queues/qstash.server.ts'],
   },
   'upstash-qstash': {
     name: 'Upstash QStash',
+    layer: 'infrastructure',
     packages: {
       '@upstash/qstash': '^2.7.0',
     },
@@ -63,9 +83,11 @@ export const KNOWN_SERVICES = {
       'QSTASH_CURRENT_SIGNING_KEY',
       'QSTASH_NEXT_SIGNING_KEY',
     ],
+    templates: ['app/lib/queues/qstash.server.ts'],
   },
   'cloudflare-r2': {
     name: 'Cloudflare R2 Storage',
+    layer: 'infrastructure',
     packages: {
       '@aws-sdk/client-s3': '^3.500.0',
     },
@@ -75,15 +97,53 @@ export const KNOWN_SERVICES = {
       'CLOUDFLARE_R2_SECRET_ACCESS_KEY',
       'CLOUDFLARE_R2_BUCKET_NAME',
     ],
+    templates: ['app/lib/storage/r2.server.ts'],
+  },
+  'cloudflare-cron': {
+    name: 'Cloudflare Cron Triggers',
+    layer: 'infrastructure',
+    packages: {},
+    envKeys: [
+      'CLOUDFLARE_CRON_SECRET',
+      'CRON_SECRET',
+    ],
+    templates: [],
   },
   resend: {
     name: 'Resend Email',
+    layer: 'gateway',
     packages: {
       resend: '^3.2.0',
     },
     envKeys: [
       'RESEND_API_KEY',
     ],
+    templates: ['app/lib/email/resend.server.ts'],
+  },
+  stripe: {
+    name: 'Stripe Payments',
+    layer: 'gateway',
+    packages: {
+      stripe: '^17.0.0',
+    },
+    envKeys: [
+      'STRIPE_SECRET_KEY',
+      'STRIPE_WEBHOOK_SECRET',
+    ],
+    templates: ['app/lib/payments/stripe.server.ts'],
+  },
+  'byok-ai': {
+    name: 'BYOK AI Providers',
+    layer: 'ai',
+    packages: {
+      ai: '^4.0.0',
+    },
+    envKeys: [
+      'BYOK_ENCRYPTION_KEY',
+      'OPENAI_API_KEY',
+      'ANTHROPIC_API_KEY',
+    ],
+    templates: ['app/lib/ai/byok.server.ts'],
   },
 };
 
@@ -196,6 +256,8 @@ export function extractResearchFindings(root = process.cwd()) {
 }
 
 /**
+ * @deprecated Legacy fallback helper retained for backward compatibility and test coverage.
+ * Production initialization dispatches the AI Schema Architect (`ss-new-migration`) in Step 9 Phase 2.
  * Synthesizes valid PostgreSQL DDL with table schemas, constraints, indexes, and RLS policies.
  */
 export function synthesizeInitialMigration(context = {}) {
@@ -407,6 +469,99 @@ CREATE POLICY "${tName}_delete_workspace_admin"
 }
 
 /**
+ * Validates a PostgreSQL migration SQL string or file path for syntax,
+ * Row Level Security (RLS) coverage, zero placeholder tokens, and absence of
+ * generic dummy-only columns (`name TEXT` / `metadata JSONB`) when domain fields are declared.
+ *
+ * @param {string} sqlOrPath - Raw SQL DDL or path to a `.sql` migration file.
+ * @param {{ domainFields?: string[], rejectDummyStub?: boolean }} [options]
+ * @returns {{ valid: boolean, errors: string[], tables: string[], rlsTables: string[], policyCount: number }}
+ */
+export function validateMigrationSql(sqlOrPath, options = {}) {
+  const errors = [];
+  let sql = '';
+
+  if (typeof sqlOrPath !== 'string' || !sqlOrPath.trim()) {
+    return { valid: false, errors: ['Migration SQL is empty.'], tables: [], rlsTables: [], policyCount: 0 };
+  }
+
+  if (sqlOrPath.trim().endsWith('.sql') && !sqlOrPath.includes('\n')) {
+    if (!existsSync(sqlOrPath)) {
+      return { valid: false, errors: [`Migration file not found: ${sqlOrPath}`], tables: [], rlsTables: [], policyCount: 0 };
+    }
+    sql = readFileSync(sqlOrPath, 'utf8');
+  } else {
+    sql = sqlOrPath;
+  }
+
+  if (!sql.trim()) {
+    errors.push('Migration SQL is empty.');
+  }
+
+  if (/\b(TODO|TBD)\b/i.test(sql)) {
+    errors.push('Migration SQL contains unresolved TODO/TBD placeholder tokens.');
+  }
+
+  let parenCount = 0;
+  for (const ch of sql) {
+    if (ch === '(') parenCount += 1;
+    if (ch === ')') parenCount -= 1;
+    if (parenCount < 0) break;
+  }
+  if (parenCount !== 0) {
+    errors.push('Migration SQL has unbalanced parentheses.');
+  }
+
+  const tables = [];
+  const tableRegex = /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:public\.)?([a-zA-Z0-9_]+)/gi;
+  let match;
+  while ((match = tableRegex.exec(sql)) !== null) {
+    tables.push(match[1].toLowerCase());
+  }
+
+  if (tables.length === 0) {
+    errors.push('Migration SQL must declare at least one CREATE TABLE statement.');
+  }
+
+  const rlsTables = [];
+  const rlsRegex = /ALTER\s+TABLE\s+(?:public\.)?([a-zA-Z0-9_]+)\s+ENABLE\s+ROW\s+LEVEL\s+SECURITY/gi;
+  while ((match = rlsRegex.exec(sql)) !== null) {
+    rlsTables.push(match[1].toLowerCase());
+  }
+
+  for (const t of tables) {
+    if (!rlsTables.includes(t)) {
+      errors.push(`Table "${t}" is missing ENABLE ROW LEVEL SECURITY.`);
+    }
+  }
+
+  const policyMatches = sql.match(/CREATE\s+POLICY\s+/gi) || [];
+  if (tables.length > 0 && policyMatches.length === 0) {
+    errors.push('Migration SQL must declare at least one CREATE POLICY statement.');
+  }
+
+  const domainFields = Array.isArray(options.domainFields) ? options.domainFields : [];
+  const hasDummyStub =
+    /\bname\s+TEXT\s+NOT\s+NULL\s*,\s*\r?\n\s*metadata\s+JSONB\b/i.test(sql);
+  if (hasDummyStub && (domainFields.length > 0 || options.rejectDummyStub)) {
+    const missingDomain = domainFields.filter((f) => !new RegExp(`\\b${f}\\b`, 'i').test(sql));
+    if (missingDomain.length > 0 || options.rejectDummyStub) {
+      errors.push(
+        `Generic dummy-only columns (name TEXT / metadata JSONB) detected without declared domain fields (${missingDomain.join(', ') || 'domain attributes'}).`
+      );
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    tables,
+    rlsTables,
+    policyCount: policyMatches.length,
+  };
+}
+
+/**
  * Generates TypeScript type definitions mirroring database tables.
  */
 export function generateDatabaseTypes(tableNames = ['workspaces', 'profiles', 'workspace_members']) {
@@ -508,6 +663,11 @@ export type TablesUpdate<T extends keyof Database['public']['Tables']> =
 
 /**
  * Updates application .env.example, .dev.vars.example (for Cloudflare Workers / RR8), and docs/bible/ environments documentation.
+ *
+ * @param {string} appPath - Absolute or relative path to the application directory.
+ * @param {string[]} [envKeys] - Researched environment variable keys to append.
+ * @param {string} [root] - Workspace root containing docs/bible/.
+ * @param {string|null} [archetype] - Active pack archetype (e.g. 'rr8-supabase-cf'); forces RR8 handling.
  */
 export function syncEnvironmentVariables(appPath, envKeys = [], root = process.cwd(), archetype = null) {
   const isRR8 =
@@ -936,5 +1096,213 @@ export function scaffoldApplicationDomain(context = {}, appPath = 'apps/web') {
     },
     env: envResult,
     packages: pkgResult,
+  };
+}
+
+function resolveKnownService(serviceName) {
+  const normalized = String(serviceName || '').trim().toLowerCase();
+  if (!normalized) return null;
+  if (KNOWN_SERVICES[normalized]) {
+    return { id: normalized, def: KNOWN_SERVICES[normalized] };
+  }
+  const matchedKey = Object.keys(KNOWN_SERVICES).find(
+    (k) => k === normalized || k.includes(normalized) || normalized.includes(k),
+  );
+  return matchedKey ? { id: matchedKey, def: KNOWN_SERVICES[matchedKey] } : null;
+}
+
+function stripEnvKeysFromFile(filePath, keysToRemove) {
+  if (!existsSync(filePath) || keysToRemove.size === 0) return [];
+  const raw = readFileSync(filePath, 'utf8');
+  const removed = [];
+  const nextLines = [];
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim();
+    if (trimmed && !trimmed.startsWith('#') && trimmed.includes('=')) {
+      const key = trimmed.split('=')[0].trim();
+      if (keysToRemove.has(key)) {
+        removed.push(key);
+        continue;
+      }
+    }
+    nextLines.push(line);
+  }
+  const updated = nextLines.join('\n').replace(/\n{3,}/g, '\n\n');
+  writeFileSync(filePath, updated, 'utf8');
+  return removed;
+}
+
+function appendMissingEnvKeysToFile(filePath, keysToAdd) {
+  if (keysToAdd.length === 0) return [];
+  let content = existsSync(filePath) ? readFileSync(filePath, 'utf8') : '';
+  const existingKeys = new Set(
+    content
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('#') && l.includes('='))
+      .map((l) => l.split('=')[0].trim()),
+  );
+  const missing = keysToAdd.filter((k) => !existingKeys.has(k));
+  if (missing.length === 0) return [];
+
+  if (content.length > 0 && !content.endsWith('\n')) {
+    content += '\n';
+  }
+  if (!content.includes('# === ShiftStone Researched & Baseline Services ===')) {
+    content += '\n# === ShiftStone Researched & Baseline Services ===\n';
+  }
+  for (const key of missing) {
+    content += `${key}="your_${key.toLowerCase()}_here"\n`;
+  }
+  mkdirSync(path.dirname(filePath), { recursive: true });
+  writeFileSync(filePath, content, 'utf8');
+  return missing;
+}
+
+/**
+ * Atomically applies modular service overlays (add/remove) to an application directory.
+ * Updates package.json, .env.example, .dev.vars.example (if applicable), and
+ * docs/bible/02-setup-and-devops/environments-and-secrets.md idempotently.
+ *
+ * @param {string} root - Workspace root directory.
+ * @param {string} appPath - Target application directory (relative to root or absolute).
+ * @param {{ add?: string[], remove?: string[] }} [overlays]
+ */
+export function applyServiceOverlays(root = process.cwd(), appPath = 'apps/web', overlays = {}) {
+  const resolvedAppPath = path.isAbsolute(appPath) ? appPath : path.resolve(root, appPath);
+  mkdirSync(resolvedAppPath, { recursive: true });
+
+  const addList = Array.isArray(overlays.add) ? overlays.add : [];
+  const removeList = Array.isArray(overlays.remove) ? overlays.remove : [];
+
+  const added = [];
+  const removed = [];
+  const packagesToAdd = {};
+  const envKeysToAdd = [];
+
+  for (const name of addList) {
+    const resolved = resolveKnownService(name);
+    if (!resolved) continue;
+    added.push(resolved.id);
+    Object.assign(packagesToAdd, resolved.def.packages || {});
+    for (const k of resolved.def.envKeys || []) {
+      if (!envKeysToAdd.includes(k)) envKeysToAdd.push(k);
+    }
+  }
+
+  const protectedPackages = new Set(Object.keys(packagesToAdd));
+  const protectedEnvKeys = new Set(envKeysToAdd);
+  const packagesToRemove = new Set();
+  const envKeysToRemove = new Set();
+
+  for (const name of removeList) {
+    const resolved = resolveKnownService(name);
+    if (!resolved) continue;
+    removed.push(resolved.id);
+    for (const pkgName of Object.keys(resolved.def.packages || {})) {
+      if (!protectedPackages.has(pkgName)) packagesToRemove.add(pkgName);
+    }
+    for (const k of resolved.def.envKeys || []) {
+      if (!protectedEnvKeys.has(k)) envKeysToRemove.add(k);
+    }
+  }
+
+  // 1. Update package.json deterministically
+  const pkgPath = path.join(resolvedAppPath, 'package.json');
+  let pkg = {
+    name: 'web-app',
+    version: '0.1.0',
+    private: true,
+    dependencies: {},
+  };
+  if (existsSync(pkgPath)) {
+    try {
+      pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+    } catch {
+      // keep fallback
+    }
+  }
+  pkg.dependencies = pkg.dependencies || {};
+  const packagesRemoved = [];
+  for (const pkgName of packagesToRemove) {
+    if (pkgName in pkg.dependencies) {
+      delete pkg.dependencies[pkgName];
+      packagesRemoved.push(pkgName);
+    }
+  }
+  const packagesAdded = [];
+  for (const [pkgName, version] of Object.entries(packagesToAdd)) {
+    if (pkg.dependencies[pkgName] !== version) {
+      pkg.dependencies[pkgName] = version;
+      packagesAdded.push(pkgName);
+    }
+  }
+  const sortedDeps = {};
+  for (const key of Object.keys(pkg.dependencies).sort()) {
+    sortedDeps[key] = pkg.dependencies[key];
+  }
+  pkg.dependencies = sortedDeps;
+  writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8');
+
+  // 2. Synchronize .env.example, .dev.vars.example, and .dev.vars
+  const envExamplePath = path.join(resolvedAppPath, '.env.example');
+  const devVarsExamplePath = path.join(resolvedAppPath, '.dev.vars.example');
+  const devVarsPath = path.join(resolvedAppPath, '.dev.vars');
+  const isRR8 =
+    existsSync(path.join(resolvedAppPath, 'wrangler.jsonc')) ||
+    existsSync(devVarsExamplePath) ||
+    existsSync(path.join(resolvedAppPath, 'react-router.config.ts'));
+
+  stripEnvKeysFromFile(envExamplePath, envKeysToRemove);
+  const envKeysAdded = appendMissingEnvKeysToFile(envExamplePath, envKeysToAdd);
+
+  if (isRR8) {
+    stripEnvKeysFromFile(devVarsExamplePath, envKeysToRemove);
+    appendMissingEnvKeysToFile(devVarsExamplePath, envKeysToAdd);
+    if (existsSync(devVarsPath)) {
+      stripEnvKeysFromFile(devVarsPath, envKeysToRemove);
+      appendMissingEnvKeysToFile(devVarsPath, envKeysToAdd);
+    }
+  }
+
+  // 3. Update docs/bible/02-setup-and-devops/environments-and-secrets.md
+  const activeEnvContent = existsSync(envExamplePath) ? readFileSync(envExamplePath, 'utf8') : '';
+  const activeKeys = Array.from(
+    new Set(
+      activeEnvContent
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l && !l.startsWith('#') && l.includes('='))
+        .map((l) => l.split('=')[0].trim()),
+    ),
+  );
+  const bibleDevopsDir = path.join(root, 'docs', 'bible', '02-setup-and-devops');
+  mkdirSync(bibleDevopsDir, { recursive: true });
+  const bibleDocPath = path.join(bibleDevopsDir, 'environments-and-secrets.md');
+  const docContent = `# Environments and Secrets Configuration
+
+This chapter specifies the required environment variables and production secret provisionings for the application.
+
+## Active Environment Variables Ledger
+
+| Variable Key | Purpose | Required In |
+|---|---|---|
+${activeKeys.map((k) => `| \`${k}\` | Configuration key for application runtime | Production, Staging, Local |`).join('\n')}
+
+---
+
+*Generated by ShiftStone Initializer v3.0 (Unit U11 Service Overlay Engine).*
+`;
+  writeFileSync(bibleDocPath, docContent, 'utf8');
+
+  return {
+    success: true,
+    appPath: resolvedAppPath,
+    added,
+    removed,
+    packagesAdded,
+    packagesRemoved,
+    envKeysAdded,
+    envKeysRemoved: Array.from(envKeysToRemove),
   };
 }

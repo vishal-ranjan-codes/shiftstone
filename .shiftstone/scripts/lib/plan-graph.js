@@ -1,6 +1,307 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { validateSchema, resolveRepoPath, walk, normalizeSuite } from './plan-schema.js';
+import { extractPlanUnitsFromMarkdown } from '../validate-plan-units.js';
+import { validateStageContractContent } from '../validate-stage-contracts.js';
+import { inferRiskAndTddPolicy } from './plan-risk-policy.js';
+
+/**
+ * One plan-graph / manifest validation finding.
+ * @typedef {Object} PlanDiagnostic
+ * @property {string} code              Stable machine code (e.g. `CYCLE`, `ORPHAN_CHECK`).
+ * @property {string} path              Repo-relative file the finding points at.
+ * @property {string} message           Human-readable explanation.
+ * @property {string} [severity]        `'warning'` for advisory findings; absent on blocking errors.
+ */
+
+/**
+ * Result of validating one plan suite end-to-end.
+ * @typedef {Object} PlanValidationResult
+ * @property {string} suite                          Normalized suite directory path.
+ * @property {'valid'|'invalid'|'legacy/unverified'} status
+ * @property {number} phaseCount                     Distinct phases seen once the graph pass completed.
+ * @property {number} activeUnits                    Non-retired units attributed to the suite.
+ * @property {PlanDiagnostic[]} diagnostics          Blocking errors and advisory warnings, in discovery order.
+ * @property {any} manifest                          Parsed plan-manifest/v1 (or virtual Tier-1) object; null before load.
+ * @property {Array<{ path: string, record: any }>} units Loaded plan-unit documents with their paths.
+ * @property {number} [tier]                         Declared or inferred ladder tier; absent for legacy suites.
+ * @property {boolean} [isVirtualTier1]              True when the manifest was synthesized from CONTEXT.md.
+ * @property {string[]} [blockedHoldouts]            Holdout paths stripped from declared scopes.
+ */
+
+function isHoldoutPath(relPath) {
+  const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!norm) return false;
+  return /(?:^|\/)(?:\.shiftstone\/)?harness\/evals\/holdouts(?:\/|$)/i.test(norm);
+}
+
+function stripHoldoutList(paths, diagnostics, manifestPath, seenBlocked) {
+  const clean = [];
+  for (const raw of paths || []) {
+    const norm = String(raw || '').replace(/\\/g, '/').replace(/^\.\//, '').trim();
+    if (!norm) continue;
+    if (isHoldoutPath(norm)) {
+      if (!seenBlocked.has(norm)) {
+        seenBlocked.add(norm);
+        diagnostics.push({
+          code: 'HOLDOUT_LEAK_BLOCKED',
+          severity: 'warning',
+          path: norm,
+          message: `HOLDOUT_LEAK_BLOCKED: Holdout path "${norm}" excluded from ${manifestPath} sourcePaths.`,
+        });
+      }
+      continue;
+    }
+    clean.push(raw);
+  }
+  return clean;
+}
+
+export function parseCommandToRunner(command) {
+  const trimmed = String(command || 'node --version').trim();
+  if (/[&|;<>`]/.test(trimmed)) {
+    return {
+      executable: process.platform === 'win32' ? 'cmd' : 'sh',
+      args: [process.platform === 'win32' ? '/c' : '-c', trimmed],
+      cwd: '.',
+    };
+  }
+  const tokens = [];
+  let current = '';
+  let quote = null;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (current) {
+        tokens.push(current);
+        current = '';
+      }
+    } else {
+      current += ch;
+    }
+  }
+  if (current) tokens.push(current);
+  if (tokens.length === 0) {
+    return { executable: 'node', args: ['--version'], cwd: '.' };
+  }
+  return { executable: tokens[0], args: tokens.slice(1), cwd: '.' };
+}
+
+function buildVirtualTier1Manifest(root, effectiveSuite, contextPath, contextFull, rawContext, diagnostics) {
+  const scRes = validateStageContractContent(rawContext, contextPath, { root });
+  const fm = scRes.frontmatter;
+  if (!fm || fm.schemaVersion !== 'stage-contract/v1') {
+    return null;
+  }
+
+  for (const v of scRes.violations) {
+    diagnostics.push({ code: v.code, path: contextPath, message: v.message });
+  }
+
+  const extractedUnits = extractPlanUnitsFromMarkdown(rawContext, contextFull);
+  const unitIdsList = extractedUnits.length > 0 ? extractedUnits.map((u) => u.unitId) : ['U1'];
+  const requirementIds = Array.from(
+    new Set(extractedUnits.flatMap((u) => u.requirementIds || []))
+  );
+
+  const rawTargets = [];
+  for (const u of extractedUnits) {
+    for (const tf of u.targetFiles || []) rawTargets.push(tf);
+  }
+  for (const out of fm.outputs || []) {
+    if (out?.path) rawTargets.push(out.path);
+  }
+
+  const sourcePaths = [];
+  const newSourcePaths = [];
+  const seenTargets = new Set();
+  const seenBlockedHoldouts = new Set();
+  for (const rawTarget of rawTargets) {
+    const norm = String(rawTarget).replace(/\\/g, '/').replace(/^\.\//, '').trim();
+    if (!norm || seenTargets.has(norm)) continue;
+    seenTargets.add(norm);
+    if (isHoldoutPath(norm)) {
+      if (!seenBlockedHoldouts.has(norm)) {
+        seenBlockedHoldouts.add(norm);
+        diagnostics.push({
+          code: 'HOLDOUT_LEAK_BLOCKED',
+          severity: 'warning',
+          path: norm,
+          message: `HOLDOUT_LEAK_BLOCKED: Holdout path "${norm}" excluded from Tier 1 sourcePaths.`,
+        });
+      }
+      continue;
+    }
+    const abs = resolveRepoPath(root, norm, { mustExist: false });
+    if (fs.existsSync(abs)) {
+      sourcePaths.push(norm);
+    } else {
+      newSourcePaths.push(norm);
+    }
+  }
+
+  if (sourcePaths.length === 0) {
+    for (const inp of fm.inputs || []) {
+      if (!inp?.path) continue;
+      const norm = String(inp.path).replace(/\\/g, '/').replace(/^\.\//, '').trim();
+      if (isHoldoutPath(norm)) {
+        if (!seenBlockedHoldouts.has(norm)) {
+          seenBlockedHoldouts.add(norm);
+          diagnostics.push({
+            code: 'HOLDOUT_LEAK_BLOCKED',
+            severity: 'warning',
+            path: norm,
+            message: `HOLDOUT_LEAK_BLOCKED: Holdout path "${norm}" excluded from Tier 1 sourcePaths.`,
+          });
+        }
+        continue;
+      }
+      const abs = resolveRepoPath(root, norm, { mustExist: false });
+      if (fs.existsSync(abs) && !sourcePaths.includes(norm)) {
+        sourcePaths.push(norm);
+      }
+    }
+  }
+  if (sourcePaths.length === 0) {
+    sourcePaths.push(contextPath);
+  }
+
+  const acceptanceIds = Array.from(
+    new Set(extractedUnits.flatMap((u) => (u.acceptanceCriteria || []).map((a) => a.id)).filter(Boolean))
+  );
+  if (acceptanceIds.length === 0) {
+    acceptanceIds.push('AC-U1-01');
+  }
+
+  const checks = [];
+  const seenCheckIds = new Set();
+  const coveredCommands = new Set();
+  const makeUniqueSlug = (base) => {
+    const clean =
+      String(base)
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/-+/g, '-')
+        .replace(/^-+|-+$/g, '') || 'check';
+    let candidate = clean;
+    let idx = 2;
+    while (seenCheckIds.has(candidate)) {
+      candidate = `${clean}-${idx++}`;
+    }
+    seenCheckIds.add(candidate);
+    return candidate;
+  };
+
+  for (const ec of fm.exitCriteria || []) {
+    const levelNum = Number(String(ec.level || 'L1').replace(/[^0-9]/g, '')) || 1;
+    const isManual = levelNum >= 4;
+    const cmdStr = String(ec.command || 'node --version').trim();
+    coveredCommands.add(cmdStr);
+    const check = {
+      id: makeUniqueSlug(ec.id || `ec-${checks.length + 1}`),
+      acceptanceIds,
+      level: Math.min(5, Math.max(1, levelNum)),
+      kind: isManual ? 'manual' : 'automated',
+      required: true,
+      regressionFor: [],
+      sourcePaths,
+      environmentKeys: [],
+    };
+    if (isManual) {
+      check.procedure = `${cmdStr} -> ${ec.expected || 'Verify manually'}`;
+    } else {
+      check.runner = parseCommandToRunner(cmdStr);
+    }
+    checks.push(check);
+  }
+
+  for (const u of extractedUnits) {
+    const cmdStr = String(u.verificationCommand || '').trim();
+    if (!cmdStr || coveredCommands.has(cmdStr)) continue;
+    coveredCommands.add(cmdStr);
+    const uAcc = (u.acceptanceCriteria || []).map((a) => a.id).filter(Boolean);
+    checks.push({
+      id: makeUniqueSlug(`unit-${u.unitId}-verify`),
+      acceptanceIds: uAcc.length > 0 ? uAcc : acceptanceIds,
+      level: 1,
+      kind: 'automated',
+      required: true,
+      regressionFor: [],
+      sourcePaths,
+      environmentKeys: [],
+      runner: parseCommandToRunner(cmdStr),
+    });
+  }
+
+  if (checks.length === 0) {
+    checks.push({
+      id: makeUniqueSlug('tier1-default-check'),
+      acceptanceIds,
+      level: 1,
+      kind: 'automated',
+      required: true,
+      regressionFor: [],
+      sourcePaths,
+      environmentKeys: [],
+      runner: { executable: 'node', args: ['--version'], cwd: '.' },
+    });
+  }
+
+  const policy = inferRiskAndTddPolicy(
+    {
+      contract: contextPath,
+      sourcePaths,
+      newSourcePaths,
+      unitIds: unitIdsList,
+      requirementIds,
+    },
+    0
+  );
+
+  const suiteId =
+    String(fm.planId || path.posix.basename(effectiveSuite))
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'tier-1-plan';
+
+  return {
+    schema: 'plan-manifest/v1',
+    suiteId,
+    definitionRevision: 1,
+    tier: 1,
+    phases: [
+      {
+        phaseId: 'P1',
+        contract: contextPath,
+        unitIds: unitIdsList.slice(0, 8),
+        dependsOn: [],
+        sourcePaths,
+        ...(newSourcePaths.length > 0 ? { newSourcePaths } : {}),
+        checks,
+        requiredReview: policy.reviewPolicy !== 'deterministic-only',
+        humanApprovalRequired: false,
+        riskTier: policy.riskTier,
+        tddMode: policy.tddMode,
+        reviewPolicy: policy.reviewPolicy,
+        modelTier: policy.modelTier,
+        parallelChecks: policy.parallelChecks,
+        recovery: {
+          retry: 'Repair scoped Tier 1 target files and re-run exitCriteria checks.',
+          rollback: `git checkout -- ${sourcePaths.join(' ')}`,
+        },
+      },
+    ],
+  };
+}
 
 export const sameSet = (a, b) => {
   const sa = new Set(a);
@@ -148,7 +449,7 @@ function validateDetailedUnits(body, ids) {
  * Loads and validates plan-manifest.json for a suite.
  * @param {string} root
  * @param {string} suitePath
- * @returns {{ manifest: any, diagnostics: Array<{ code: string, path: string, message: string }> }}
+ * @returns {{ manifest: any, diagnostics: PlanDiagnostic[] }}
  */
 export function loadPlanManifest(root, suitePath) {
   const diagnostics = [];
@@ -166,7 +467,7 @@ export function loadPlanManifest(root, suitePath) {
  * Validates the DAG and check graph of a plan manifest.
  * @param {object} manifest
  * @param {{ root?: string, manifestPath?: string }} [options]
- * @returns {Array<{ code: string, path: string, message: string }>}
+ * @returns {PlanDiagnostic[]}
  */
 export function validatePlanGraph(manifest, options = {}) {
   const manifestPath = options.manifestPath || 'plan-manifest.json';
@@ -235,6 +536,22 @@ export function validatePlanGraph(manifest, options = {}) {
         }
       }
     }
+    const phaseAncestors = ancestors.get(phase.phaseId) || new Set();
+    for (const depId of phaseAncestors) {
+      const depPhase = phases.get(depId);
+      if (!depPhase) continue;
+      const sharedDirs = (phase.sourcePaths || []).filter(
+        (sp) => (depPhase.sourcePaths || []).includes(sp) && (sp === '.' || !path.extname(sp))
+      );
+      if (sharedDirs.length > 0) {
+        diagnostics.push({
+          code: 'OVERLAPPING_DIRECTORY_SCOPE',
+          severity: 'warning',
+          path: manifestPath,
+          message: `${phase.phaseId} and predecessor ${depId} share broad directory sourcePaths [${sharedDirs.join(', ')}]`,
+        });
+      }
+    }
   }
 
   return diagnostics;
@@ -244,7 +561,7 @@ export function validatePlanGraph(manifest, options = {}) {
  * Validates a plan suite end-to-end: manifest, plan units, DAG, bidirectional tracing, and stage contracts.
  * @param {string} root
  * @param {string} suite
- * @returns {object}
+ * @returns {PlanValidationResult}
  */
 export function validatePlan(root, suite) {
   const diagnostics = [];
@@ -264,16 +581,39 @@ export function validatePlan(root, suite) {
   try {
     resolveRepoPath(root, effectiveSuite, { mustExist: true });
     const manifestPath = `${effectiveSuite}/plan-manifest.json`;
+    let manifest = null;
     if (!fs.existsSync(resolveRepoPath(root, manifestPath))) {
-      result.status = 'legacy/unverified';
-      return result;
+      const contextPath = `${effectiveSuite}/CONTEXT.md`;
+      const contextFull = resolveRepoPath(root, contextPath, { mustExist: false });
+      if (fs.existsSync(contextFull)) {
+        const rawContext = fs.readFileSync(contextFull, 'utf8');
+        const virtualManifest = buildVirtualTier1Manifest(
+          root,
+          effectiveSuite,
+          contextPath,
+          contextFull,
+          rawContext,
+          diagnostics
+        );
+        if (virtualManifest) {
+          manifest = virtualManifest;
+          result.tier = 1;
+          result.isVirtualTier1 = true;
+        }
+      }
+      if (!manifest) {
+        result.status = 'legacy/unverified';
+        return result;
+      }
+    } else {
+      manifest = load(manifestPath);
+      result.tier = manifest.tier ?? (manifest.phases.length > 1 ? 2 : 1);
     }
-    const manifest = load(manifestPath);
     result.manifest = manifest;
     for (const message of validateSchema(manifest, 'plan-manifest/v1', manifestPath)) {
       error('SCHEMA', manifestPath, message);
     }
-    if (diagnostics.length) return result;
+    if (diagnostics.some((d) => d.severity !== 'warning')) return result;
 
     const unitDir = `${effectiveSuite}/plan-units`;
     const hasUnitDir = fs.existsSync(resolveRepoPath(root, unitDir, { mustExist: false }));
@@ -286,7 +626,7 @@ export function validatePlan(root, suite) {
       messages.forEach((message) => error('UNIT_SCHEMA', file, message));
       result.units.push({ path: file, record });
     }
-    if (diagnostics.length) return result;
+    if (diagnostics.some((d) => d.severity !== 'warning')) return result;
 
     const units = new Map();
     const phases = new Map();
@@ -382,6 +722,10 @@ export function validatePlan(root, suite) {
         }
       }
 
+      const seenBlockedHoldouts = new Set(
+        diagnostics.filter((d) => d.code === 'HOLDOUT_LEAK_BLOCKED').map((d) => d.path)
+      );
+
       const covered = new Set();
       for (const check of phase.checks) {
         if (checkIds.has(check.id)) error('DUPLICATE_CHECK', manifestPath, check.id);
@@ -395,6 +739,7 @@ export function validatePlan(root, suite) {
             error('REGRESSION_REFERENCE', manifestPath, `${check.id}: ${earlier} is not a predecessor`);
           }
         }
+        check.sourcePaths = stripHoldoutList(check.sourcePaths, diagnostics, manifestPath, seenBlockedHoldouts);
         for (const source of check.sourcePaths) resolveRepoPath(root, source);
         if (check.runner) resolveRepoPath(root, check.runner.cwd);
       }
@@ -402,13 +747,38 @@ export function validatePlan(root, suite) {
       for (const id of accepted) {
         if (!covered.has(id)) error('ORPHAN_ACCEPTANCE', manifestPath, `${phase.phaseId}: ${id}`);
       }
+      phase.sourcePaths = stripHoldoutList(phase.sourcePaths, diagnostics, manifestPath, seenBlockedHoldouts);
+      if (Array.isArray(phase.newSourcePaths)) {
+        phase.newSourcePaths = stripHoldoutList(phase.newSourcePaths, diagnostics, manifestPath, seenBlockedHoldouts);
+      }
       for (const source of phase.sourcePaths) resolveRepoPath(root, source);
+      for (const source of phase.newSourcePaths || []) resolveRepoPath(root, source, { mustExist: false });
+      for (const depId of ancestors.get(phase.phaseId) || []) {
+        const depPhase = phases.get(depId);
+        if (!depPhase) continue;
+        const sharedDirs = (phase.sourcePaths || []).filter(
+          (sp) => (depPhase.sourcePaths || []).includes(sp) && (sp === '.' || !path.extname(sp))
+        );
+        if (sharedDirs.length > 0) {
+          diagnostics.push({
+            code: 'OVERLAPPING_DIRECTORY_SCOPE',
+            severity: 'warning',
+            path: manifestPath,
+            message: `${phase.phaseId} and predecessor ${depId} share broad directory sourcePaths [${sharedDirs.join(', ')}]`,
+          });
+        }
+      }
 
       const contractFull = resolveRepoPath(root, contractPath, { mustExist: true });
       const rawContract = fs.readFileSync(contractFull, 'utf8');
       const stage = parseStage(rawContract);
-      if (stage.error || (stage.metadata.type !== 'ICM Stage' && stage.metadata.type !== 'plan')) {
-        error('STAGE', contractPath, stage.error || 'Expected ICM Stage or plan');
+      if (
+        stage.error ||
+        (stage.metadata.type !== 'ICM Stage' &&
+          stage.metadata.type !== 'plan' &&
+          stage.metadata.type !== 'stage-contract')
+      ) {
+        error('STAGE', contractPath, stage.error || 'Expected ICM Stage, stage-contract, or plan');
       }
 
       // Check ICM stage headings if structured as ICM Stage
@@ -514,10 +884,15 @@ export function validatePlan(root, suite) {
     }
 
     result.phaseCount = phases.size;
+    result.blockedHoldouts = Array.from(
+      new Set(diagnostics.filter((d) => d.code === 'HOLDOUT_LEAK_BLOCKED').map((d) => d.path))
+    );
     result.activeUnits = (hasUnitDir && unitFiles.length > 0)
       ? [...units.values()].filter((u) => u.lifecycle !== 'retired' && u.status !== 'retired').length
       : [...manifest.phases].reduce((sum, p) => sum + (p.unitIds?.length || 0), 0);
-    result.status = diagnostics.length ? 'invalid' : 'valid';
+    result.status = diagnostics.some((d) => d.severity !== 'warning' && d.code !== 'OVERLAPPING_DIRECTORY_SCOPE')
+      ? 'invalid'
+      : 'valid';
   } catch (failure) {
     error('INPUT', suite, failure.message);
   }

@@ -48,7 +48,11 @@ describe('6.8 — bookkeeping skill (LLM-Wiki catalog maintenance)', () => {
     expect(entry?.tags).toContain('docs');
 
     const agents = await readFile(path.join(root, 'AGENTS.md'), 'utf8');
-    expect(agents).toContain('ss-bookkeeping');
+    expect(agents).toContain('<!-- SKILL-INDEX:BEGIN -->');
+    expect(agents).toContain('1 skills');
+    expect(agents).toContain('skills-manifest.yaml');
+    const writtenManifest = await readFile(path.join(root, '.shiftstone', 'context', 'skills-manifest.yaml'), 'utf8');
+    expect(writtenManifest).toContain('ss-bookkeeping');
   });
 
   it('its one-pass procedure repairs planted stale indexes and broken links', async () => {

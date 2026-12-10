@@ -13,11 +13,31 @@ export const MAX_TOKENS_APPROX = 4500;
 export const MIN_TOPIC_FILES_PER_CHAPTER = 2;
 
 /**
+ * @typedef {Object} ModularStructureViolation
+ * @property {string} path      Absolute path of the offending directory or file.
+ * @property {string} rule      Machine-readable rule id (EXISTS, NO_CHAPTERS, MISSING_INDEX_MD,
+ *   INSUFFICIENT_TOPIC_FILES, LINE_BUDGET_EXCEEDED).
+ * @property {string} message   Human-readable explanation of the violation.
+ * @property {string} [chapter] Chapter folder name the violation belongs to.
+ * @property {string} [file]    Markdown file name (line-budget violations only).
+ */
+
+/**
+ * @typedef {Object} ModularStructureReport
+ * @property {boolean} ok                    True when zero violations were detected.
+ * @property {boolean} valid                 Alias of `ok` for validator-contract parity.
+ * @property {ModularStructureViolation[]} violations
+ * @property {Record<string, string[]>} chapters  Map of chapter folder name -> sorted markdown file names.
+ * @property {number} [chapterCount]         Number of `NN-*` chapter directories found
+ *   (absent on the directory-missing early return).
+ */
+
+/**
  * Validates a bible directory or chapter structure against the Modular Chapter Subfolder Standard.
  *
  * @param {string} bibleDir Absolute path to docs/bible or pack bible-overlays
  * @param {object} [options]
- * @returns {object} Validation report
+ * @returns {ModularStructureReport} Validation report
  */
 export function validateModularBibleStructure(bibleDir, options = {}) {
   const violations = [];

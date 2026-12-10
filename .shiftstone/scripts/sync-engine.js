@@ -41,6 +41,7 @@ export const UNIVERSAL_SYNC_AREAS = [
   'harness',
   'context',
   'init',
+  'init.js',
   'observability',
   'tests',
   'governance',
@@ -53,6 +54,12 @@ export const UNIVERSAL_SYNC_AREAS = [
   'vitest.config.ts',
   'tsconfig.json',
 ];
+
+/**
+ * Root-level directories outside `.shiftstone/` that represent shared universal
+ * CLI and skill surfaces.
+ */
+export const ROOT_SYNC_AREAS = ['bin', '.agents/skills'];
 
 /**
  * Sync areas whose files carry a product-identity token. Compared and written
@@ -173,6 +180,8 @@ export const PROTECTED_BOUNDARY_PATTERNS = [
   /\.shiftstone[\\/]path-scoped-rules[\\/]structure\.md$/,
   /\.shiftstone[\\/]path-scoped-rules[\\/]ui-rules\.md$/,
   /\.shiftstone[\\/]path-scoped-rules[\\/]workspace-init-rules\.md$/,
+  /\.agents[\\/]skills[\\/]ss-sync-engine(?:[\\/]|$)/,
+  /\.agents[\\/]skills[\\/]ss-docs[\\/]instructions\.md$/,
   /package\.json$/,
   /pnpm-lock\.yaml$/,
   /AGENTS\.md$/,
@@ -217,6 +226,8 @@ function walkFiles(dir, baseDir = dir) {
  * @property {string} [rendered]   Identity-rendered text to write on apply (templated items only).
  * @property {string} [diff]       Unified diff of the normalized contents (templated drift only).
  * @property {number} [bytesDiff]  Size delta of the compared contents.
+ * @property {boolean} [rootLevel] True for items compared outside `.shiftstone/` (root parity pass),
+ *                                 which are reported without the `.shiftstone/` prefix.
  */
 
 /**
@@ -228,8 +239,51 @@ function walkFiles(dir, baseDir = dir) {
  * @property {EngineDiffItem[]} created
  * @property {EngineDiffItem[]} updated
  * @property {string[]} protectedSkipped
+ * @property {string[]} dependencyMismatches Runtime dependency drift lines from
+ *   `checkRuntimeDependencies()` (root-level parity pass only; empty when a
+ *   `pathFilter` narrows the comparison to engine files).
  * @property {string[]} errors
  */
+
+function compareSemverCore(a, b) {
+  const parse = (v) => {
+    const m = String(v || '').trim().match(/^[\^~>=<]*(\d+)\.(\d+)\.(\d+)/);
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  if (!pa || !pb) return String(a).trim() === String(b).trim();
+  // Same major version (and >= minor.patch for caret/exact compatibility)
+  if (pa[0] !== pb[0]) return false;
+  if (pb[1] > pa[1]) return true;
+  if (pb[1] === pa[1] && pb[2] >= pa[2]) return true;
+  return String(a).trim() === String(b).trim();
+}
+
+export function checkRuntimeDependencies(parentRoot, childRoot) {
+  const parentPkgPath = path.join(parentRoot, '.shiftstone', 'package.json');
+  const childPkgPath = path.join(childRoot, '.shiftstone', 'package.json');
+  if (!existsSync(parentPkgPath) || !existsSync(childPkgPath)) return [];
+
+  const errors = [];
+  try {
+    const parentPkg = JSON.parse(readFileSync(parentPkgPath, 'utf8'));
+    const childPkg = JSON.parse(readFileSync(childPkgPath, 'utf8'));
+    const parentDeps = parentPkg.dependencies || {};
+    const childDeps = childPkg.dependencies || {};
+    for (const [pkg, parentRange] of Object.entries(parentDeps)) {
+      const childRange = childDeps[pkg];
+      if (!childRange) {
+        errors.push(`Runtime dependency mismatch in .shiftstone/package.json for "${pkg}": parent=${parentRange}, child=missing`);
+      } else if (!compareSemverCore(parentRange, childRange)) {
+        errors.push(`Runtime dependency mismatch in .shiftstone/package.json for "${pkg}": parent=${parentRange}, child=${childRange}`);
+      }
+    }
+  } catch (err) {
+    errors.push(`Error checking .shiftstone/package.json dependencies: ${err.message}`);
+  }
+  return errors;
+}
 
 /**
  * @param {{ parentRoot?: string, childRoot?: string, direction?: 'outward'|'inward', pathFilter?: string|null }} [options]
@@ -239,14 +293,14 @@ export function computeEngineDiff(options = {}) {
   const parentRoot = options.parentRoot ? path.resolve(options.parentRoot) : DEFAULT_PARENT_ROOT;
   const childRoot = options.childRoot ? path.resolve(options.childRoot) : DEFAULT_CHILD_ROOT;
   const direction = options.direction || 'outward'; // 'outward' (parent -> child) or 'inward' (child -> parent)
-  const pathFilter = options.pathFilter ? options.pathFilter.replace(/\\/g, '/').replace(/^\.shiftstone\/?/, '') : null;
+  const rawFilter = options.pathFilter ? options.pathFilter.replace(/\\/g, '/') : null;
+  const isRootFilter = rawFilter ? ROOT_SYNC_AREAS.some((area) => rawFilter === area || rawFilter.startsWith(`${area}/`)) : false;
+  const pathFilter = rawFilter ? rawFilter.replace(/^\.shiftstone\/?/, '') : null;
 
-  const srcBase = direction === 'outward'
-    ? path.join(parentRoot, '.shiftstone')
-    : path.join(childRoot, '.shiftstone');
-  const dstBase = direction === 'outward'
-    ? path.join(childRoot, '.shiftstone')
-    : path.join(parentRoot, '.shiftstone');
+  const srcRoot = direction === 'outward' ? parentRoot : childRoot;
+  const dstRoot = direction === 'outward' ? childRoot : parentRoot;
+  const srcBase = path.join(srcRoot, '.shiftstone');
+  const dstBase = path.join(dstRoot, '.shiftstone');
 
   const result = {
     direction,
@@ -256,6 +310,7 @@ export function computeEngineDiff(options = {}) {
     created: [],
     updated: [],
     protectedSkipped: [],
+    dependencyMismatches: [],
     errors: [],
   };
 
@@ -268,10 +323,10 @@ export function computeEngineDiff(options = {}) {
     return result;
   }
 
-  // Determine areas to scan
-  const areasToScan = pathFilter
-    ? [pathFilter]
-    : UNIVERSAL_SYNC_AREAS;
+  // Determine areas to scan inside `.shiftstone/`
+  const areasToScan = isRootFilter
+    ? []
+    : (pathFilter ? [pathFilter] : UNIVERSAL_SYNC_AREAS);
 
   const relativeFiles = new Set();
   for (const area of areasToScan) {
@@ -361,6 +416,63 @@ export function computeEngineDiff(options = {}) {
     }
   }
 
+  // Scan root-level universal surfaces (bin/ and .agents/skills/ss-*)
+  const rootAreas = isRootFilter ? [rawFilter] : (pathFilter ? [] : ROOT_SYNC_AREAS);
+  const rootRelativeFiles = new Set();
+  for (const area of rootAreas) {
+    const srcArea = path.join(srcRoot, area);
+    if (!existsSync(srcArea)) continue;
+    const stat = statSync(srcArea);
+    if (area === '.agents/skills' && stat.isDirectory()) {
+      for (const entry of readdirSync(srcArea, { withFileTypes: true })) {
+        if (!entry.isDirectory() || !entry.name.startsWith('ss-')) continue;
+        for (const rel of walkFiles(path.join(srcArea, entry.name), srcRoot)) {
+          rootRelativeFiles.add(rel);
+        }
+      }
+    } else if (stat.isDirectory()) {
+      for (const rel of walkFiles(srcArea, srcRoot)) {
+        rootRelativeFiles.add(rel);
+      }
+    } else {
+      rootRelativeFiles.add(area);
+    }
+  }
+
+  for (const rel of rootRelativeFiles) {
+    if (isProtected(rel)) {
+      result.protectedSkipped.push(rel);
+      continue;
+    }
+    const srcFile = path.join(srcRoot, rel);
+    const dstFile = path.join(dstRoot, rel);
+    if (!existsSync(dstFile)) {
+      result.created.push({ rel, src: srcFile, dst: dstFile, rootLevel: true });
+      continue;
+    }
+    try {
+      const srcBuf = readFileSync(srcFile);
+      const dstBuf = readFileSync(dstFile);
+      if (srcBuf.equals(dstBuf)) {
+        result.identical.push(rel);
+      } else {
+        result.updated.push({
+          rel,
+          src: srcFile,
+          dst: dstFile,
+          rootLevel: true,
+          bytesDiff: srcBuf.length - dstBuf.length,
+        });
+      }
+    } catch (err) {
+      result.errors.push(`Error reading file ${rel}: ${err.message}`);
+    }
+  }
+
+  if (!pathFilter) {
+    result.dependencyMismatches.push(...checkRuntimeDependencies(parentRoot, childRoot));
+  }
+
   return result;
 }
 
@@ -397,6 +509,7 @@ export function buildStats(diff, options = {}) {
     updated: diff.updated.length,
     templatedDrift: diff.updated.filter((u) => u.templated).length,
     protectedSkipped: diff.protectedSkipped.length,
+    dependencyMismatches: diff.dependencyMismatches.length,
     errors: diff.errors,
     actionsApplied: 0,
   };
@@ -413,7 +526,7 @@ export function syncEngine(options = {}) {
   }
 
   if (checkOnly) {
-    const inSync = diff.created.length === 0 && diff.updated.length === 0;
+    const inSync = diff.created.length === 0 && diff.updated.length === 0 && diff.dependencyMismatches.length === 0;
     return { ok: inSync, stats, diff };
   }
 
@@ -425,7 +538,7 @@ export function syncEngine(options = {}) {
 if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
   const args = process.argv.slice(2);
   const dryRun = args.includes('--dry-run');
-  const check = args.includes('--check');
+  const check = args.includes('--check') || args.includes('--verify-only');
 
   let direction = 'outward';
   for (const arg of args) {
@@ -483,7 +596,8 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   if (diff.created.length > 0) {
     console.log('➕ Created files:');
     for (const f of diff.created) {
-      console.log(`  + .shiftstone/${f.rel}${f.templated ? ' [templated]' : ''}`);
+      const displayPath = f.rootLevel ? f.rel : `.shiftstone/${f.rel}`;
+      console.log(`  + ${displayPath}${f.templated ? ' [templated]' : ''}`);
     }
     console.log('');
   }
@@ -492,7 +606,8 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
     console.log('🔄 Updated files:');
     for (const f of diff.updated) {
       const marker = f.templated ? ' [templated rule drift]' : '';
-      console.log(`  ~ .shiftstone/${f.rel} (${f.bytesDiff >= 0 ? '+' : ''}${f.bytesDiff} bytes)${marker}`);
+      const displayPath = f.rootLevel ? f.rel : `.shiftstone/${f.rel}`;
+      console.log(`  ~ ${displayPath} (${f.bytesDiff >= 0 ? '+' : ''}${f.bytesDiff} bytes)${marker}`);
     }
     console.log('');
   }
@@ -511,7 +626,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
 
   if (check) {
     const driftedRules = diff.updated.filter((f) => f.templated).map((f) => f.rel);
-    const inSync = diff.created.length === 0 && diff.updated.length === 0;
+    const inSync = diff.created.length === 0 && diff.updated.length === 0 && diff.dependencyMismatches.length === 0;
     if (!inSync) {
       if (driftedRules.length > 0) {
         console.error('Drifted rule files (post identity-normalization):');
@@ -519,7 +634,13 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
           console.error(`  ~ .shiftstone/${rel}`);
         }
       }
-      console.error(`FAIL: Drift detected between engines (${stats.created} creates, ${stats.updated} updates). Run with --dry-run or apply.`);
+      if (diff.dependencyMismatches.length > 0) {
+        console.error('Runtime dependency mismatches:');
+        for (const msg of diff.dependencyMismatches) {
+          console.error(`  ! ${msg}`);
+        }
+      }
+      console.error(`FAIL: Drift detected between engines (${stats.created} creates, ${stats.updated} updates, ${stats.dependencyMismatches} dep mismatches). Run with --dry-run or apply.`);
       process.exit(1);
     }
     console.log('PASS: Engine directories are 100% in sync.');

@@ -84,7 +84,7 @@ describe('Unit U1 — Socratic Plain-Text Intake & Adaptive Question Router', ()
       expect(result.wordCount).toBeLessThan(20);
       expect(result.missingAttributes.length).toBeGreaterThan(0);
       expect(typeof result.followUpQuestion).toBe('string');
-      expect(result.followUpQuestion.length).toBeGreaterThan(10);
+      expect(result.followUpQuestion!.length).toBeGreaterThan(10);
     });
 
     it('returns sufficient: true for comprehensive product descriptions with >= 2 attributes and >= 20 words', () => {

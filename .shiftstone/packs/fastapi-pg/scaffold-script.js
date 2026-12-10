@@ -15,6 +15,8 @@ export function run(context) {
   const projectName = answers?.projectName ?? 'MySaaSApp';
   const projectNameLower = projectName.toLowerCase().replace(/[^a-z0-9]/g, '-');
 
+  if (answers?.skipStarter === true) return { created };
+
   if (!existsSync(targetDir)) {
     mkdirSync(targetDir, { recursive: true });
     created.push(appPath);
@@ -99,5 +101,10 @@ uv run pytest
     created.push(path.join(appPath, name));
   }
   if (created.length > 0) console.log(`   🐍 fastapi scaffold created: ${created.join(', ')}`);
+  for (const required of ['pyproject.toml', 'main.py']) {
+    if (!existsSync(path.join(targetDir, required))) {
+      throw new Error(`Missing required starter artifact in ${appPath}/: ${required}`);
+    }
+  }
   return { created };
 }

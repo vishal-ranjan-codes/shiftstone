@@ -8,7 +8,10 @@
  *      two independent git remotes
  *   3. Default (flagship) init preserves the pre-refactor UX: bible
  *      overlays byte-identical, pack surface overlays (path rules +
- *      workflows) byte-identical, 9 seeded ADRs, 37 pack skills junctioned
+ *      workflows) byte-identical, seeded ADRs rendered, every active pack
+ *      skill junctioned (counts derived, not pinned)
+ *   4. Backlog hygiene follows REQ-13: init purges previously composed phase
+ *      folders and ships a `pending-synthesis` MOC for /ss-backlog to fill
  */
 
 import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
@@ -18,9 +21,19 @@ import { checkAll } from '../../governance/index-generator.ts';
 import { main } from '../../init.js';
 import { composeArchetypes } from '../../init/compose.js';
 import { buildVariables } from '../../init/variables.js';
-import { makeWorkspace, walkFiles } from './workspace-fixture.js';
+import { listActivePackSkills, listCoreSkills } from '../../context/skill-paths.js';
+import { makeWorkspace, TEMPLATE_ROOT, walkFiles } from './workspace-fixture.js';
 
 const STACK_TOKENS = /react[ -]?router|supabase|cloudflare|wrangler|tailwind|shadcn/i;
+
+/**
+ * Every test here runs a full `init` composition against a temp workspace (fixture copy of packs,
+ * bible, rules and all core skills, then the whole steering/manifest generation). Measured on this
+ * host in isolation: 63–72 s per composition, so the previous 60 s ceiling timed out on time alone
+ * and masked the assertions behind it. Kept well below the suite's slowest gate so a genuine hang
+ * still fails.
+ */
+const INIT_TIMEOUT_MS = 180_000;
 
 /**
  * Surfaces init composes for the active workspace. Excludes `packs/` (the
@@ -45,9 +58,19 @@ const ACTIVE_SURFACE = [
   '.agents',
 ];
 
+/**
+ * Engine skills (`ss-*`) ship byte-identically into every archetype workspace and are the
+ * initializer/steering catalogue: they must name all archetypes to do their job (the archetype
+ * menu, the path-scoped rule catalogue, the plan templates). Same reasoning as the `packs/`
+ * exclusion above, so they are outside the "this workspace was composed for stack X" claim.
+ * Pack-composed project skills stay in scope.
+ */
+const ENGINE_SKILL_PATH = /^\.agents\/skills\/ss-[^/]+\//;
+
 function findStackTokens(root: string): string[] {
   const hits: string[] = [];
   const scanFile = (file: string) => {
+    if (ENGINE_SKILL_PATH.test(file.replace(/\\/g, '/'))) return;
     const content = readFileSync(path.join(root, file), 'utf8');
     content.split(/\r?\n/).forEach((line, index) => {
       if (STACK_TOKENS.test(line)) hits.push(`${file}:${index + 1}: ${line.trim().slice(0, 120)}`);
@@ -100,45 +123,17 @@ describe('exit criterion — --archetype=fastapi-pg produces zero RR8/Supabase/C
     expect(manifest).toContain('activePacks:\n    - fastapi-pg');
     expect(manifest).not.toContain('react-router-routing');
 
-    // Skills view: only the core skills, every pack junction pruned
+    // Skills view: only the core skills, every pack junction pruned. Derive the roster from the
+    // same source the fixture seeds (`listCoreSkills(TEMPLATE_ROOT)`) instead of a pinned literal:
+    // a literal rots on every skill addition (this one silently drifted 33 → 36 when ss-backlog,
+    // ss-bible and ss-steering landed), while a composition bug that drops or leaks a skill still
+    // fails the comparison.
     const skillsDir = path.join(root, '.agents', 'skills');
     const entries = walkFiles(skillsDir, '').map((f) => f.split('/')[0]);
     const dirs = [...new Set(entries)];
-    expect(dirs.sort()).toEqual([
-      'find-skills',
-      'ss-add-skill',
-      'ss-backlog-sync',
-      'ss-bookkeeping',
-      'ss-brainstorm',
-      'ss-brand',
-      'ss-brand-naming',
-      'ss-bug-report',
-      'ss-deploy',
-      'ss-diagnose',
-      'ss-docs',
-      'ss-execute-plan',
-      'ss-import-research',
-      'ss-init',
-      'ss-lesson',
-      'ss-loop-author',
-      'ss-new-cron-job',
-      'ss-new-feature',
-      'ss-new-migration',
-      'ss-nexus',
-      'ss-plan',
-      'ss-push',
-      'ss-refresh-research',
-      'ss-research',
-      'ss-review',
-      'ss-schema-sync',
-      'ss-simplify',
-      'ss-status',
-      'ss-sync-bible',
-      'ss-sync-engine',
-      'ss-upgrade-research',
-      'ss-upgrade-skill',
-      'ss-verify',
-    ]);
+    const core = listCoreSkills(TEMPLATE_ROOT);
+    expect(core.length).toBeGreaterThan(30);
+    expect(dirs.sort()).toEqual([...core].sort());
 
     // Bible stays the stack-agnostic template (no rr8 overlays)
     const architecture = readFileSync(
@@ -168,7 +163,7 @@ describe('exit criterion — --archetype=fastapi-pg produces zero RR8/Supabase/C
     const mainPy = readFileSync(path.join(root, 'apps', 'api', 'main.py'), 'utf8');
     expect(mainPy).toContain('PyApp');
     expect(mainPy).not.toContain('{{');
-  }, 60_000);
+  }, INIT_TIMEOUT_MS);
 });
 
 describe('exit criterion — default flagship init preserves pre-refactor UX', () => {
@@ -240,24 +235,32 @@ describe('exit criterion — default flagship init preserves pre-refactor UX', (
         '- **Consequences**: Avoids complex server/client component boundaries from RSC; provides unified loaders, actions, and middleware per route module.',
     );
 
-    // 3. All 37 pack skills surfaced as junctions + 32 real core skills (31 ss-* + find-skills = 69)
+    // 3. Every active-pack skill surfaces as a junction alongside every core skill. Both counts are
+    //    derived from the sources init itself reads (the composed registry and the engine skill
+    //    tree) instead of pinned literals, which rotted here: the roster assumed 32 core skills /
+    //    70 total and silently broke when ss-backlog, ss-bible and ss-steering landed.
     const skillsDir = path.join(root, '.agents', 'skills');
-    const skillNames = new Set<string>();
-    let junctions = 0;
-    for (const { name } of readdirSync(skillsDir, { withFileTypes: true })) {
-      skillNames.add(name);
-      if (lstatSync(path.join(skillsDir, name)).isSymbolicLink()) junctions += 1;
-    }
-    expect(junctions).toBe(37);
-    expect(skillNames.size).toBe(70);
+    const entries = readdirSync(skillsDir, { withFileTypes: true });
+    const isLinkEntry = (name: string) => lstatSync(path.join(skillsDir, name)).isSymbolicLink();
+    const junctions = entries.filter((e) => isLinkEntry(e.name)).length;
+    const realDirs = entries.filter((e) => e.isDirectory() && !isLinkEntry(e.name)).length;
+    expect(junctions).toBeGreaterThan(30);
+    expect(junctions).toBe(listActivePackSkills(root).length);
+    expect(realDirs).toBe(listCoreSkills(TEMPLATE_ROOT).length);
+    expect(entries.length).toBe(junctions + realDirs);
 
-    // 4. Generated manifest: 70 skills, flagship active, INDEX refreshed
+    // 4. Generated manifest: same skill count, flagship active, INDEX refreshed
     const manifest = readFileSync(path.join(root, '.shiftstone', 'context', 'skills-manifest.yaml'), 'utf8');
     expect(manifest).toContain('- rr8-supabase-cf');
-    expect((manifest.match(/^ {4}- name: /gm) ?? []).length).toBe(70);
+    expect((manifest.match(/^ {4}- name: /gm) ?? []).length).toBe(entries.length);
     const agents = readFileSync(path.join(root, 'AGENTS.md'), 'utf8');
-    expect(agents).toContain('react-router-routing');
-    expect(agents).toContain('loop-author');
+    // Layer-0 diet (AC-U16-01): AGENTS.md ships the slim SKILL-INDEX pointer block (category counts
+    // + registry path), never a per-skill listing — 70 names cannot fit the <= 650-token ceiling.
+    // The names live in skills-manifest.yaml, so that is where they must be asserted.
+    expect(agents).toContain('<!-- SKILL-INDEX:BEGIN -->');
+    expect(agents).toMatch(/- \d+ skills .*skills-manifest\.yaml/s);
+    expect(manifest).toContain('react-router-routing');
+    expect(manifest).toContain('loop-author');
 
     // 5. Workspace files from the pack's spec (pre-refactor shape)
     expect(readFileSync(path.join(root, 'pnpm-workspace.yaml'), 'utf8')).toBe(
@@ -284,7 +287,7 @@ describe('exit criterion — default flagship init preserves pre-refactor UX', (
     const metadata = JSON.parse(readFileSync(path.join(root, '.workspace-git.json'), 'utf8'));
     expect(metadata.version).toBe(2);
     expect(metadata.archetypes[0].name).toBe('rr8-supabase-cf');
-  }, 60_000);
+  }, INIT_TIMEOUT_MS);
 });
 
 describe('exit criterion — polyglot monorepo with two independent git remotes', () => {
@@ -307,9 +310,13 @@ describe('exit criterion — polyglot monorepo with two independent git remotes'
     expect(webConfig).toContain('https://github.com/octocat/polyglot-app.git');
     expect(apiConfig).toContain('https://github.com/octocat/polyglot-fastapi-pg-app.git');
 
+    // Root ignores carry loop state only — child app directories must stay visible to the outer
+    // repo (asserted the same way in dual-repo.test.ts:58), so this used-to-expect-`/apps/*`
+    // assertion encoded the superseded contract and could never pass.
     const gitignore = readFileSync(path.join(root, '.gitignore'), 'utf8');
-    expect(gitignore).toContain('/apps/web/');
-    expect(gitignore).toContain('/apps/api/');
+    expect(gitignore).toContain('.loops/*/state.json');
+    expect(gitignore).not.toContain('/apps/web/');
+    expect(gitignore).not.toContain('/apps/api/');
 
     const metadata = JSON.parse(readFileSync(path.join(root, '.workspace-git.json'), 'utf8'));
     expect(metadata.archetypes).toHaveLength(2);
@@ -327,7 +334,7 @@ describe('exit criterion — polyglot monorepo with two independent git remotes'
     expect(existsSync(path.join(root, '.agents', 'skills', 'react-router-routing'))).toBe(true);
     const product = readFileSync(path.join(root, '.shiftstone', 'static-rules', 'product.md'), 'utf8');
     expect(product).toContain('a full-stack React Router 8 + Supabase + Cloudflare application');
-  }, 60_000);
+  }, INIT_TIMEOUT_MS);
 });
 
 describe('composition rewrites path scopes when --app-path relocates the app folder', () => {
@@ -353,7 +360,7 @@ describe('composition rewrites path scopes when --app-path relocates the app fol
     const manifest = readFileSync(path.join(root, '.shiftstone', 'context', 'skills-manifest.yaml'), 'utf8');
     expect(manifest).toContain('apps/console/');
     expect(manifest).not.toContain('apps/web/');
-  }, 60_000);
+  }, INIT_TIMEOUT_MS);
 });
 
 describe('project-skill template parameterization (pack variables over core defaults)', () => {
@@ -379,7 +386,7 @@ describe('project-skill template parameterization (pack variables over core defa
     // 3-tier compliant: the manifest generator must accept the synthesized skill
     const manifest = readFileSync(path.join(root, '.shiftstone', 'context', 'skills-manifest.yaml'), 'utf8');
     expect(manifest).toContain('- name: payments');
-  }, 60_000);
+  }, INIT_TIMEOUT_MS);
 
   it('a non-flagship composition keeps the template token-free via core defaults', async () => {
     const root = await makeWorkspace();
@@ -402,47 +409,47 @@ describe('project-skill template parameterization (pack variables over core defa
     expect(instructions).not.toMatch(STACK_TOKENS);
     const manifest = readFileSync(path.join(root, '.shiftstone', 'context', 'skills-manifest.yaml'), 'utf8');
     expect(manifest).toContain('- name: payments');
-  }, 60_000);
+  }, INIT_TIMEOUT_MS);
 });
 
-describe('exit criterion — archetype-aware backlog seeding (LOCK-B3)', () => {
+describe('exit criterion — archetype-aware backlog hygiene (LOCK-B3 as superseded by REQ-13)', () => {
   const backlogSeedDir = (root: string) => {
     const namespaced = path.join(root, '.shiftstone', 'packs', 'rr8-supabase-cf', 'backlog-seed');
     return existsSync(namespaced)
       ? namespaced
       : path.join(root, 'packs', 'rr8-supabase-cf', 'backlog-seed');
   };
+  const composedPhases = (files: string[]) => files.filter((f) => /^Phase \d+ - [^/]+\//.test(f));
 
-  it('flagship init composes docs/backlog from the pack seed (golden parity)', async () => {
+  it('flagship init ships a pending-synthesis backlog instead of copying the static seed', async () => {
     const root = await makeWorkspace();
+    // The seed is present in this workspace and untouched by init, so the absence below proves
+    // the seeding contract changed — not that the fixture lost its packs.
+    const seedDir = backlogSeedDir(root);
+    expect(walkFiles(seedDir).length).toBeGreaterThan(0);
+
     const code = await main([`--root=${root}`, '--name=BacklogApp', '--layout=monorepo', '-y']);
     expect(code).toBe(0);
 
-    const seedDir = backlogSeedDir(root);
-    const seedFiles = walkFiles(seedDir);
-    expect(seedFiles.length).toBeGreaterThan(0);
+    const backlog = path.join(root, 'docs', 'backlog');
+    const files = walkFiles(backlog);
+    // REQ-13 / AC-U13-01: static SaaS seed phase folders are never composed at init; Step 9
+    // Phase 4 (/ss-backlog) synthesizes PRD-traced task cards into this directory.
+    expect(composedPhases(files)).toEqual([]);
+    expect(files).toContain('MOC.md');
 
-    const composition = composeArchetypes({}, { root });
-    const { map } = buildVariables({
-      answers: { projectName: 'BacklogApp', layout: 'monorepo', packageManager: 'pnpm' },
-      composition,
-    });
-    for (const rel of seedFiles) {
-      const composedPath = path.join(root, 'docs', 'backlog', rel);
-      expect(existsSync(composedPath), `docs/backlog/${rel} must be composed`).toBe(true);
-      if (rel.endsWith('index.md')) continue; // governance-regenerated, checked below
-      let expected = readFileSync(path.join(seedDir, rel), 'utf8');
-      for (const [key, value] of Object.entries(map)) expected = expected.split(key).join(value);
-      expect(readFileSync(composedPath, 'utf8'), `docs/backlog/${rel}`).toBe(expected);
-    }
-    const moc = readFileSync(path.join(root, 'docs', 'backlog', 'MOC.md'), 'utf8');
-    expect(moc).toContain('BacklogApp');
+    const moc = readFileSync(path.join(backlog, 'MOC.md'), 'utf8');
+    expect(moc).toContain('pending-synthesis');
+    expect(moc).toContain('BacklogApp'); // substituted from {{PROJECT_NAME}} by the variable pass
+    expect(moc).toContain('/ss-backlog');
+    expect(moc).not.toContain('Foundation & Auth Setup');
+    expect(moc).not.toMatch(STACK_TOKENS);
 
-    const check = await checkAll(path.join(root, 'docs', 'backlog'));
+    const check = await checkAll(backlog);
     expect([...check.missing, ...check.stale]).toEqual([]);
-  }, 60_000);
+  }, INIT_TIMEOUT_MS);
 
-  it('composing fastapi-pg over a flagship-seeded backlog purges flagship files and seeds the generic template', async () => {
+  it('composing fastapi-pg over a flagship-seeded backlog purges every previously composed entry', async () => {
     const root = await makeWorkspace();
     // Simulate a workspace previously composed from the flagship seed.
     const backlog = path.join(root, 'docs', 'backlog');
@@ -454,22 +461,20 @@ describe('exit criterion — archetype-aware backlog seeding (LOCK-B3)', () => {
     expect(code).toBe(0);
 
     const files = walkFiles(backlog);
-    // Zero flagship-titled task files, zero stack tokens anywhere in the backlog
+    // The purge is archetype-independent: no previously composed phase survives, and nothing in
+    // the backlog carries the old stack's vocabulary.
+    expect(composedPhases(files)).toEqual([]);
     for (const rel of files) {
       expect(rel, `purged file resurfaced: ${rel}`).not.toMatch(STACK_TOKENS);
       expect(readFileSync(path.join(backlog, rel), 'utf8'), `stack token in ${rel}`).not.toMatch(STACK_TOKENS);
     }
-    expect(files.some((f) => f.startsWith('Phase 1 - Foundation/'))).toBe(true);
-    expect(files.some((f) => f.startsWith('Phase 2 - Feature/'))).toBe(true);
-    expect(files.some((f) => f.startsWith('Phase 3 - Ship/'))).toBe(true);
 
-    // MOC.md lists only the composed generic entries
     const moc = readFileSync(path.join(backlog, 'MOC.md'), 'utf8');
     expect(moc).toContain('PyApp');
-    expect(moc).toContain('Phase 1 - Foundation');
+    expect(moc).toContain('pending-synthesis');
     expect(moc).not.toContain('Foundation & Auth Setup');
 
     const check = await checkAll(backlog);
     expect([...check.missing, ...check.stale]).toEqual([]);
-  }, 60_000);
+  }, INIT_TIMEOUT_MS);
 });

@@ -232,7 +232,7 @@ describe('Unit U15 — Initializer v2.2 Full Lifecycle E2E Certification (REQ-IN
     expect(launchpad.deferred_setup.some((s) => s.command === '/ss-brand')).toBe(true);
     expect(launchpad.core_lifecycle_actions.some((s) => s.command === '/ss-plan')).toBe(true);
 
-    const finalization = finalizeLaunchpad({
+    const finalization = await finalizeLaunchpad({
       root,
       state: finalState,
       pipeline,

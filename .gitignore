@@ -14,9 +14,6 @@ Thumbs.db
 coverage/
 .turbo/
 
-# Dual-Repo Monorepo Architecture: Nested Web Application (tracked in its own Git repository)
-/apps/web/
-
 # Workspace Git deployment metadata (contains local remote config & push status)
 .workspace-git.json
 

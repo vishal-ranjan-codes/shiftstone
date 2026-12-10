@@ -30,27 +30,56 @@ function ensureAppGitignore(appDir) {
   return true;
 }
 
-function appendRootIgnores(root, appPaths) {
+function appendRootIgnores(root) {
   const gitignorePath = path.join(root, '.gitignore');
   if (!existsSync(gitignorePath)) {
     writeFileSync(gitignorePath, '', 'utf8');
   }
   const existing = readFileSync(gitignorePath, 'utf8');
-  const wanted = [
-    '',
-    '# App directories (each is its own git repo)',
-    ...appPaths.map((appPath) => `/${appPath.replace(/\\/g, '/')}/`),
-    '# Loop state',
-    '.loops/*/state.json',
-  ];
+  const wanted = ['# Loop state', '.loops/*/state.json'];
   const existingLines = existing.split(/\r?\n/);
-  const missing = wanted.filter((line) => {
-    if (line === '') return false;
-    return !existingLines.includes(line);
-  });
+  const missing = wanted.filter((line) => line !== '' && !existingLines.includes(line));
   if (missing.length === 0) return false;
-  appendFileSync(gitignorePath, `${missing.join('\n')}\n`, 'utf8');
+  const prefix = existing.length === 0 || existing.endsWith('\n') ? existing : `${existing}\n`;
+  writeFileSync(gitignorePath, `${prefix}${missing.join('\n')}\n`, 'utf8');
   return true;
+}
+
+function writeGitmodules(root, repos) {
+  const entries = repos
+    .filter((r) => r.path && r.path !== '.')
+    .map((r) => {
+      const normalizedPath = r.path.replace(/\\/g, '/');
+      const url = r.remote ?? `./${normalizedPath}`;
+      return `[submodule "${normalizedPath}"]\n\tpath = ${normalizedPath}\n\turl = ${url}\n\tbranch = main`;
+    });
+  if (entries.length === 0) return false;
+  writeFileSync(path.join(root, '.gitmodules'), `${entries.join('\n')}\n`, 'utf8');
+  return true;
+}
+
+function injectRootBootstrapScripts(root) {
+  const pkgPath = path.join(root, 'package.json');
+  if (!existsSync(pkgPath)) return false;
+  try {
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+    if (!pkg.scripts || typeof pkg.scripts !== 'object') pkg.scripts = {};
+    let changed = false;
+    if (!pkg.scripts.prepare) {
+      pkg.scripts.prepare = 'node .shiftstone/scripts/ensure-apps.js';
+      changed = true;
+    }
+    if (!pkg.scripts.setup) {
+      pkg.scripts.setup = 'node .shiftstone/scripts/ensure-apps.js && pnpm install';
+      changed = true;
+    }
+    if (changed) {
+      writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, 'utf8');
+    }
+    return changed;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -98,10 +127,9 @@ export function setupDualRepo({ root, composition, answers }) {
     repos.push({ path: appPath, remote: remoteUrl, archetype: archetype.name });
   });
 
-  appendRootIgnores(
-    root,
-    composition.archetypes.map((a) => a.effectiveAppPath),
-  );
+  appendRootIgnores(root);
+  writeGitmodules(root, repos);
+  injectRootBootstrapScripts(root);
 
   // Root workspace repository: drop the framework template remote, set the
   // project's own remote, stage the seeded workspace locally.

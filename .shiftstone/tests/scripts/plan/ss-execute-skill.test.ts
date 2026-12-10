@@ -79,4 +79,19 @@ describe('Unit U11 — Upgrade ss-execute-plan Skill with CLI Step Orchestration
     expect(promptMd).toContain('.shiftstone/scripts/plan.js close');
     expect(promptMd).toContain('readTargets');
   });
+
+  it('AC-U6-01 (REQ-06): documents single-pass verification, advisory split, scaffold-facts/approve, baseline-aware suites, and Windows-safe search', () => {
+    const instrMd = fs.readFileSync(path.join(SS_EXECUTE_DIR, 'instructions.md'), 'utf8');
+    const govMd = fs.readFileSync(path.join(SS_EXECUTE_DIR, 'resources/governor-prompt.md'), 'utf8');
+    const implMd = fs.readFileSync(path.join(SS_EXECUTE_DIR, 'resources/implementer-prompt.md'), 'utf8');
+
+    expect(instrMd).toContain('scaffold-facts');
+    expect(instrMd).toContain('plan.js approve');
+    expect(instrMd).toContain('advisory');
+    expect(instrMd).toContain('git grep');
+    expect(instrMd).toContain('node_modules/ajv');
+    expect(govMd).toContain('scaffold-facts');
+    expect(govMd).toContain('advisory');
+    expect(implMd).toContain('Single-Pass');
+  });
 });

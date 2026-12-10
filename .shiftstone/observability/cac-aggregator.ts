@@ -14,6 +14,27 @@ import path from 'node:path';
 import { parse as parseYaml } from 'yaml';
 
 import type { AnyTerminalState } from '../harness/loop-runner/types.ts';
+import {
+  computeEffectiveUsdCost,
+  computeKvCacheHitRate,
+} from './cost-tracker.ts';
+
+export type CacheHealthBand = 'healthy' | 'warning' | 'critical' | 'unknown';
+
+export const computeRowKvCacheHitRate = computeKvCacheHitRate;
+
+/**
+ * Classifies KV-cache hit rate per HR-1 D3:
+ * >= 0.80 -> healthy, 0.50..0.799 -> warning (< 0.65 alert), < 0.50 -> critical.
+ */
+export function classifyCacheHealth(hitRate: number | null | undefined): CacheHealthBand {
+  if (hitRate === null || hitRate === undefined || Number.isNaN(hitRate)) {
+    return 'unknown';
+  }
+  if (hitRate >= 0.8) return 'healthy';
+  if (hitRate >= 0.5) return 'warning';
+  return 'critical';
+}
 
 export interface RunRow {
   timestamp: string;
@@ -27,6 +48,14 @@ export interface RunRow {
   accepted_changes: number;
   cost_per_accepted_change_usd: number | null;
   archetype?: string;
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  kv_cache_hit_rate?: number | null;
+  effective_dollars_usd?: number;
+  turns?: number;
+  wall_clock_ms?: number;
 }
 
 export interface FirstPass {
@@ -50,10 +79,20 @@ export interface Metrics {
   key: string;
   runs: number;
   dollars: number;
+  effective_dollars_usd: number;
   tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  kv_cache_hit_rate: number | null;
+  cache_health: CacheHealthBand;
+  avg_turns: number | null;
+  median_wall_clock_ms: number | null;
   accepted: number;
   /** dollars / accepted changes; null when nothing was accepted (visibly broken loop). */
   cac_usd: number | null;
+  effective_cac_usd: number | null;
   first_pass: FirstPass;
   terminal: Record<string, number>;
 }
@@ -157,9 +196,57 @@ export function tokenBurn(rows: RunRow[]): TokenBurn {
   };
 }
 
+function rowEffectiveDollars(row: RunRow): number {
+  if (typeof row.effective_dollars_usd === 'number') {
+    return row.effective_dollars_usd;
+  }
+  const hasBreakdown =
+    row.input_tokens !== undefined ||
+    row.output_tokens !== undefined ||
+    row.cache_read_tokens !== undefined ||
+    row.cache_write_tokens !== undefined;
+  if (hasBreakdown && (!row.dollars_usd || row.dollars_usd === 0)) {
+    return computeEffectiveUsdCost(row);
+  }
+  if (typeof row.dollars_usd === 'number' && row.dollars_usd > 0) {
+    return row.dollars_usd;
+  }
+  return hasBreakdown ? computeEffectiveUsdCost(row) : 0;
+}
+
+function median(values: number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) return sorted[mid];
+  return Number(((sorted[mid - 1] + sorted[mid]) / 2).toFixed(2));
+}
+
 function metricsFor(key: string, rows: RunRow[]): Metrics {
   const dollars = rows.reduce((sum, r) => sum + (r.dollars_usd ?? 0), 0);
+  const effectiveDollars = rows.reduce((sum, r) => sum + rowEffectiveDollars(r), 0);
   const accepted = rows.reduce((sum, r) => sum + (r.accepted_changes ?? 0), 0);
+  const inputTokens = rows.reduce((sum, r) => sum + (r.input_tokens ?? 0), 0);
+  const outputTokens = rows.reduce((sum, r) => sum + (r.output_tokens ?? 0), 0);
+  const cacheReadTokens = rows.reduce((sum, r) => sum + (r.cache_read_tokens ?? 0), 0);
+  const cacheWriteTokens = rows.reduce((sum, r) => sum + (r.cache_write_tokens ?? 0), 0);
+  const hitRate = computeKvCacheHitRate({
+    input_tokens: inputTokens,
+    cache_read_tokens: cacheReadTokens,
+    cache_write_tokens: cacheWriteTokens,
+  });
+
+  const turnValues = rows.map((r) => r.turns).filter((v): v is number => typeof v === 'number');
+  const avgTurns =
+    turnValues.length > 0
+      ? Number((turnValues.reduce((s, v) => s + v, 0) / turnValues.length).toFixed(2))
+      : null;
+
+  const wallClocks = rows
+    .map((r) => r.wall_clock_ms)
+    .filter((v): v is number => typeof v === 'number');
+  const medianWallClock = median(wallClocks);
+
   const terminal: Record<string, number> = {};
   for (const state of TERMINAL_ORDER) terminal[state] = 0;
   for (const row of rows) terminal[row.terminal_state] = (terminal[row.terminal_state] ?? 0) + 1;
@@ -167,9 +254,19 @@ function metricsFor(key: string, rows: RunRow[]): Metrics {
     key,
     runs: rows.length,
     dollars: Number(dollars.toFixed(4)),
+    effective_dollars_usd: Number(effectiveDollars.toFixed(4)),
     tokens: rows.reduce((sum, r) => sum + (r.tokens ?? 0), 0),
+    input_tokens: inputTokens,
+    output_tokens: outputTokens,
+    cache_read_tokens: cacheReadTokens,
+    cache_write_tokens: cacheWriteTokens,
+    kv_cache_hit_rate: hitRate,
+    cache_health: classifyCacheHealth(hitRate),
+    avg_turns: avgTurns,
+    median_wall_clock_ms: medianWallClock,
     accepted,
     cac_usd: accepted > 0 ? Number((dollars / accepted).toFixed(4)) : null,
+    effective_cac_usd: accepted > 0 ? Number((effectiveDollars / accepted).toFixed(4)) : null,
     first_pass: firstPassRate(rows),
     terminal,
   };
@@ -313,6 +410,12 @@ export function renderDashboard(summary: DashboardSummary, opts?: {
     `- total: ${summary.burn.tokens_total} tokens over ${summary.burn.window_days} day(s)`,
     `- per run: ${summary.burn.tokens_per_run} · per day: ${summary.burn.tokens_per_day}`,
     `- first-pass success rate: ${pct(summary.totals.first_pass.rate)} (${summary.totals.first_pass.first_pass_successes}/${summary.totals.first_pass.attempted} attempted runs)`,
+    '',
+    '## Velocity & KV-Cache Telemetry',
+    '',
+    `- kv_cache_hit_rate: ${pct(summary.totals.kv_cache_hit_rate)} (${summary.totals.cache_health}) · cache_read: ${summary.totals.cache_read_tokens} · cache_write: ${summary.totals.cache_write_tokens} · input: ${summary.totals.input_tokens}`,
+    `- effective_dollars_usd: $${summary.totals.effective_dollars_usd.toFixed(4)} · effective_cac_usd: ${cac(summary.totals.effective_cac_usd)}`,
+    `- avg_turns: ${summary.totals.avg_turns === null ? '—' : summary.totals.avg_turns.toFixed(2)} · median_wall_clock_ms: ${summary.totals.median_wall_clock_ms === null ? '—' : `${summary.totals.median_wall_clock_ms} ms`}`,
     '',
     '## Oversight modes (A8)',
     '',

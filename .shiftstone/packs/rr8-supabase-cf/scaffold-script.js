@@ -98,8 +98,8 @@ export async function run(context) {
     ? `@${projectNameLower}/${path.posix.basename(appPath.replace(/\\/g, '/'))}`
     : projectNameLower;
 
-  if (!answers.cloneStarter) {
-    console.log(`   ℹ️  starter clone skipped (no --clone-starter) — ${appPath}/ not scaffolded`);
+  if (answers?.skipStarter === true) {
+    console.log(`   ℹ️  starter clone skipped (--skip-starter) — ${appPath}/ not scaffolded`);
     return { cloned: false };
   }
 
@@ -155,13 +155,38 @@ export async function run(context) {
   if (scaffolded && existsSync(appPkgPath)) {
     console.log('   📦 Installing app dependencies (pnpm install)...');
     try {
-      execFileSync('pnpm', ['install'], { cwd: targetDir, stdio: 'pipe' });
+      execFileSync('pnpm', ['install'], { cwd: targetDir, stdio: 'pipe', shell: process.platform === 'win32' });
       console.log('   ✅ App dependencies installed.');
     } catch (err) {
       console.warn(
         `   ⚠️  pnpm install did not complete (run it manually in ${appPath}/): ${
           err instanceof Error ? err.message : String(err)
         }`,
+      );
+    }
+  }
+
+  const requiredArtifacts = ['package.json', 'app/globals.css', 'app/routes.ts', 'app/components'];
+  const missingArtifacts = requiredArtifacts.filter((rel) => !existsSync(path.join(targetDir, rel)));
+  if (!scaffolded || missingArtifacts.length > 0) {
+    throw new Error(
+      `Missing required starter artifact(s) in ${appPath}/: ${missingArtifacts.join(', ') || 'starter not ingested'}. Set ${STARTER_ENV_VAR}=<dir> or pass --starter-path=<dir>.`,
+    );
+  }
+
+  // Ensure .shiftstone harness dependencies (ajv) are installed so plan.js works out of the box.
+  const shiftstonePkg = path.join(root, '.shiftstone', 'package.json');
+  const shiftstoneAjv = path.join(root, '.shiftstone', 'node_modules', 'ajv');
+  if (existsSync(shiftstonePkg) && !existsSync(shiftstoneAjv)) {
+    try {
+      execFileSync('pnpm', ['-C', '.shiftstone', 'install', '--ignore-workspace'], {
+        cwd: root,
+        stdio: 'pipe',
+        shell: process.platform === 'win32',
+      });
+    } catch (err) {
+      console.warn(
+        `   ⚠️  Could not install .shiftstone dependencies: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }

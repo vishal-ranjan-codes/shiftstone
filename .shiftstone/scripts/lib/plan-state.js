@@ -9,6 +9,8 @@ import {
   sourceDigest,
   normalizedSourceFiles,
   sha256,
+  git,
+  dirtyPaths,
 } from './plan-source.js';
 import { validateCheckerReport } from '../validate-checker-report.js';
 import { validateApproval, classifyProtectedAction } from '../validate-protected-actions.js';
@@ -16,6 +18,7 @@ import { validateApproval, classifyProtectedAction } from '../validate-protected
 export const POLICY_PATHS = [
   'AGENTS.md',
   '.shiftstone/static-rules/global.md',
+  '.shiftstone/path-scoped-rules/governance.md',
   '.shiftstone/static-rules/governance.md',
   '.shiftstone/static-rules/product.md',
   '.shiftstone/static-rules/security.md',
@@ -26,7 +29,13 @@ export const policyInputs = (root) =>
   POLICY_PATHS.filter((file) => fs.existsSync(resolveRepoPath(root, file, { mustExist: false })));
 
 export const phaseScopes = (phase) =>
-  [...new Set([...phase.sourcePaths, ...phase.checks.flatMap((check) => check.sourcePaths || [])])].sort();
+  [
+    ...new Set([
+      ...phase.sourcePaths,
+      ...(phase.newSourcePaths || []),
+      ...phase.checks.flatMap((check) => check.sourcePaths || []),
+    ]),
+  ].sort();
 
 export const phaseEnvironmentKeys = (phase) =>
   [...new Set(phase.checks.flatMap((check) => check.environmentKeys || []))].sort();
@@ -40,6 +49,26 @@ export const renderStatusTable = (phases) =>
         `| ${phase.phaseId} | ${phase.implementation} | ${phase.verification} | ${phase.review} | ${phase.acceptance} |`
     ),
   ].join('\n');
+
+/**
+ * Resolves the effective review policy for a phase, applying the documented
+ * defaults when the phase declares none.
+ * @param {{ reviewPolicy?: string, requiredReview?: boolean, riskTier?: string }} [phase]
+ * @returns {'deterministic-only'|'fast-diff'|'frontier-disjoint'}
+ */
+export function effectiveReviewPolicy(phase) {
+  if (
+    phase?.reviewPolicy === 'deterministic-only' ||
+    phase?.reviewPolicy === 'fast-diff' ||
+    phase?.reviewPolicy === 'frontier-disjoint'
+  ) {
+    return phase.reviewPolicy;
+  }
+  if (phase?.requiredReview === false) return 'deterministic-only';
+  if (phase?.riskTier === 'low') return 'deterministic-only';
+  if (phase?.riskTier === 'standard') return 'fast-diff';
+  return 'frontier-disjoint';
+}
 
 /**
  * Projects the 4 orthogonal status axes from given input state.
@@ -67,19 +96,26 @@ export function projectionAxes(input) {
     ESCALATED: 'blocked',
   };
 
+  const reviewPolicy = input.reviewPolicy || (input.requiredReview ? 'frontier-disjoint' : 'deterministic-only');
+
   const review =
     input.reviewVerdict === null || input.reviewVerdict === undefined
-      ? input.reviewRequested
+      ? input.reviewRequested || (reviewPolicy === 'deterministic-only' && input.requiredReview && verification === 'passed')
         ? 'pending'
         : 'not-requested'
       : !input.definitionFresh || !input.reviewFresh || !input.disjoint || !input.distinctActor
         ? 'pending'
         : mapped[input.reviewVerdict] || 'pending';
 
+  const reviewSatisfied =
+    reviewPolicy === 'deterministic-only'
+      ? verification === 'passed' && review !== 'rejected' && review !== 'blocked'
+      : !input.requiredReview || review === 'approved';
+
   const gatesPass =
     input.implementation === 'implemented' &&
     verification === 'passed' &&
-    (!input.requiredReview || review === 'approved') &&
+    reviewSatisfied &&
     (!input.humanApprovalRequired || input.humanApprovalValid) &&
     !input.blockingIssue;
 
@@ -145,13 +181,27 @@ function checkApprovalCovers(approval, file, actorId) {
 /**
  * Projects a single phase's authoritative runtime status against disk/evidence.
  */
+export function computeDefinitionSha256(root, suite, phase, units = [], policyPaths = []) {
+  const manifestRel = `${suite}/plan-manifest.json`;
+  const manifestFull = resolveRepoPath(root, manifestRel, { mustExist: false });
+  if (fs.existsSync(manifestFull)) {
+    return definitionHash(root, suite, phase, units, policyPaths);
+  }
+  const activeUnits = (units || []).filter((unit) => phase.unitIds?.includes(unit.record?.unitId));
+  const paths = [...new Set([phase.contract, ...activeUnits.map((unit) => unit.path), ...policyPaths])].filter(Boolean).sort();
+  paths.forEach((file) => resolveRepoPath(root, file, { mustExist: true }));
+  const inventory = snapshot(root, paths);
+  const files = inventory.files.map((file) => ({ path: file.path, sha256: file.worktreeSha256 }));
+  return digest({ paths, files });
+}
+
 export function projectPhase(root, plan, phase, handoff, options = {}) {
   const diagnostics = [];
   const checks = [];
   const note = (code, message) =>
     diagnostics.push({ code, path: plan.suite, message: `${phase.phaseId}: ${message}` });
 
-  const definitionSha256 = definitionHash(
+  const definitionSha256 = computeDefinitionSha256(
     root,
     plan.suite,
     phase,
@@ -186,6 +236,20 @@ export function projectPhase(root, plan, phase, handoff, options = {}) {
   const knownPhases = new Set(plan.manifest.phases.map((item) => item.phaseId));
   const scopes = phaseScopes(phase);
   const inside = (file) => scopes.some((scope) => scope === '.' || scope === file || file.startsWith(`${scope}/`));
+  const isExemptDocPath = (file) => {
+    const norm = file.replace(/\\/g, '/').replace(/^\.\//, '');
+    return (
+      norm.startsWith(`${plan.suite}/`) ||
+      norm.startsWith('docs/plans/') ||
+      norm.startsWith('docs/bible/') ||
+      norm === 'CHANGELOG.md' ||
+      norm === 'log.md' ||
+      norm === 'DESIGN.md' ||
+      norm.endsWith('/CHANGELOG.md') ||
+      norm.endsWith('/log.md') ||
+      norm.endsWith('/DESIGN.md')
+    );
+  };
   const phaseIds = (ids, label) =>
     ids.forEach((id) => {
       if (!knownPhases.has(id)) note('UNKNOWN_PHASE_REFERENCE', `${label}: ${id}`);
@@ -193,7 +257,9 @@ export function projectPhase(root, plan, phase, handoff, options = {}) {
 
   for (const change of handoff.changes || []) {
     resolveRepoPath(root, change.path);
-    if (!inside(change.path)) note('CHANGE_SCOPE', `${change.path}: changed path outside declared phase/check union`);
+    if (!inside(change.path) && !isExemptDocPath(change.path)) {
+      note('CHANGE_SCOPE', `${change.path}: changed path outside declared phase/check union`);
+    }
     for (const id of change.unitIds || []) {
       if (!phase.unitIds.includes(id)) note('CHANGE_UNIT', `${change.path}: ${id} is not an active unit of this phase`);
     }
@@ -228,6 +294,7 @@ export function projectPhase(root, plan, phase, handoff, options = {}) {
   const previousFiles = [...(handoff.entrySnapshot?.files || []), ...(handoff.exitSnapshot?.files || [])];
   const phaseSnapshot = snapshot(root, scopes, phaseEnvironmentKeys(phase), options.environment || {}, {
     previousFiles,
+    pendingCreationPaths: phase.newSourcePaths || [],
   });
 
   for (const record of [handoff.entrySnapshot, handoff.exitSnapshot]) {
@@ -260,10 +327,100 @@ export function projectPhase(root, plan, phase, handoff, options = {}) {
     }
   }
 
-  const sourceFresh =
+  // Collect attributed paths from other closed, gate-passing phases in the same suite (REQ-01)
+  const suiteHandoffsMap =
+    options.suiteHandoffs instanceof Map
+      ? options.suiteHandoffs
+      : new Map(
+          Array.isArray(options.suiteHandoffs)
+            ? options.suiteHandoffs.map((h) => [h.phaseId, h])
+            : Object.entries(options.suiteHandoffs || {})
+        );
+
+  const attributedPaths = new Set();
+  for (const [otherId, otherHandoff] of suiteHandoffsMap.entries()) {
+    if (otherId === phase.phaseId || !otherHandoff) continue;
+    const otherPhase = plan.manifest.phases.find((p) => p.phaseId === otherId);
+    if (!otherPhase || otherHandoff.implementation !== 'implemented') continue;
+    const otherRequiredPassed = (otherPhase.checks || [])
+      .filter((c) => c.required)
+      .every((c) => {
+        const r = otherHandoff.checks?.find((ch) => ch.checkId === c.id);
+        return r && r.result === 'passed' && (c.kind !== 'automated' || r.exitCode === 0);
+      });
+    const otherPolicy = effectiveReviewPolicy(otherPhase);
+    const otherReviewOk =
+      !otherPhase.requiredReview ||
+      otherPolicy === 'deterministic-only' ||
+      (otherHandoff.reviewRefs || []).length > 0;
+    if (!otherRequiredPassed || !otherReviewOk || !otherHandoff.entrySnapshot || !otherHandoff.exitSnapshot) continue;
+
+    for (const c of otherHandoff.changes || []) attributedPaths.add(c.path);
+    const otherBefore = new Map(
+      normalizedSourceFiles(root, otherHandoff.entrySnapshot.files || []).map((f) => [f.path, f])
+    );
+    const otherAfter = new Map(
+      normalizedSourceFiles(root, otherHandoff.exitSnapshot.files || []).map((f) => [f.path, f])
+    );
+    for (const f of new Set([...otherBefore.keys(), ...otherAfter.keys()])) {
+      if (JSON.stringify(otherBefore.get(f)) !== JSON.stringify(otherAfter.get(f))) {
+        attributedPaths.add(f);
+      }
+    }
+  }
+
+  const reviewPolicy = effectiveReviewPolicy(phase);
+  const isClosedPhase =
+    handoff.implementation === 'implemented' &&
+    Boolean(handoff.exitSnapshot?.files) &&
+    (phase.checks || [])
+      .filter((c) => c.required)
+      .every((c) => {
+        const r = handoff.checks?.find((ch) => ch.checkId === c.id);
+        return r && r.result === 'passed' && (c.kind !== 'automated' || r.exitCode === 0);
+      }) &&
+    (!phase.requiredReview || reviewPolicy === 'deterministic-only' || (handoff.reviewRefs || []).length > 0);
+
+  let downstreamSuperseded = false;
+  let sourceFresh =
     phaseSnapshot.scopeDigest === handoff.exitSnapshot?.scopeDigest &&
     phaseSnapshot.environmentDigest === handoff.exitSnapshot?.environmentDigest;
+
+  if (
+    !sourceFresh &&
+    isClosedPhase &&
+    phaseSnapshot.environmentDigest === handoff.exitSnapshot?.environmentDigest &&
+    attributedPaths.size > 0
+  ) {
+    const exitMap = new Map(normalizedSourceFiles(root, handoff.exitSnapshot.files || []).map((f) => [f.path, f]));
+    const currMap = new Map(normalizedSourceFiles(root, phaseSnapshot.files || []).map((f) => [f.path, f]));
+    const changedInScope = [];
+    for (const f of new Set([...exitMap.keys(), ...currMap.keys()])) {
+      if (JSON.stringify(exitMap.get(f)) !== JSON.stringify(currMap.get(f))) {
+        changedInScope.push(f);
+      }
+    }
+    if (changedInScope.length > 0 && changedInScope.every((f) => attributedPaths.has(f))) {
+      downstreamSuperseded = true;
+      sourceFresh = true;
+      note('DOWNSTREAM_SUPERSEDED', 'Phase source changed solely due to closed gate-passing downstream phase(s)');
+    }
+  }
+
   if (!sourceFresh) note('STALE_PHASE_SOURCE', 'Phase source/index/environment changed');
+
+  // Git-aware external commit exclusion for UNDECLARED_CHANGE (REQ-02)
+  const entryGitHead = handoff.entryGitHead || handoff.entrySnapshot?.head || null;
+  const currentGitHead = phaseSnapshot.head || (git(root, ['rev-parse', '--verify', 'HEAD'], true) || '').trim() || null;
+  const committedDiffPaths = new Set();
+  if (entryGitHead && currentGitHead && entryGitHead !== currentGitHead) {
+    const diffOut = git(root, ['diff', '--name-only', entryGitHead, currentGitHead], true) || '';
+    for (const line of diffOut.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (trimmed) committedDiffPaths.add(trimmed);
+    }
+  }
+  const workingDirtySet = new Set(dirtyPaths(root).map((item) => item.path));
 
   const observedChanges = new Set();
   if (
@@ -278,6 +435,7 @@ export function projectPhase(root, plan, phase, handoff, options = {}) {
     }
     for (const file of observedChanges) {
       if (!handoff.changes?.some((change) => change.path === file)) {
+        if (committedDiffPaths.has(file) && !workingDirtySet.has(file)) continue;
         note('UNDECLARED_CHANGE', `${file}: observed source/index change missing from the unit/reason ledger`);
       }
     }
@@ -304,16 +462,29 @@ export function projectPhase(root, plan, phase, handoff, options = {}) {
   for (const reference of handoff.reviewRefs || []) {
     try {
       const report = JSON.parse(readEvidence(root, reference));
-      const checkerRes = validateCheckerReport(report);
+      const reportForSchema =
+        reviewPolicy === 'fast-diff' && report.mode === 'fast-diff'
+          ? Object.fromEntries(Object.entries(report).filter(([k]) => k !== 'mode'))
+          : report;
+      const checkerRes = validateCheckerReport(reportForSchema);
       const violations = [
-        ...validateSchema(report, 'checker-report/v1'),
+        ...validateSchema(reportForSchema, 'checker-report/v1'),
         ...(Array.isArray(checkerRes) ? checkerRes : (checkerRes.violations || [])).map(
           (item) => item.message || String(item)
         ),
       ];
+      if (reviewPolicy === 'fast-diff') {
+        const hasHighOrCritical = (report.findings || []).some(
+          (f) => !f.resolved && (f.severity === 'high' || f.severity === 'critical')
+        );
+        if (hasHighOrCritical) {
+          violations.push('fast-diff review failed: unresolved high/critical finding present');
+        }
+      }
       const bound = !report.evidence
         ? report.targetId === phase.phaseId
-        : report.evidence?.planningSourceDigest === phaseSnapshot.scopeDigest &&
+        : (report.evidence?.planningSourceDigest === phaseSnapshot.scopeDigest ||
+            (downstreamSuperseded && report.evidence?.planningSourceDigest === handoff.exitSnapshot?.scopeDigest)) &&
           report.evidence?.planningDefinitionSha256 === definitionSha256;
       const disjoint = report.contextIsolation === 'disjoint';
       const reviewer = report.reviewerAgentId || report.reviewer;
@@ -388,10 +559,32 @@ export function projectPhase(root, plan, phase, handoff, options = {}) {
     let valid = verifyRefs(result.evidenceRefs);
     const current = snapshot(root, check.sourcePaths || [], check.environmentKeys || [], options.environment || {}, {
       previousFiles,
+      pendingCreationPaths: phase.newSourcePaths || [],
     });
+    let checkSourceFresh = result.sourceDigest === current.scopeDigest;
+    if (!checkSourceFresh && downstreamSuperseded && isClosedPhase) {
+      const checkScopes = check.sourcePaths || [];
+      const inCheckScope = (f) =>
+        checkScopes.some((scope) => scope === '.' || scope === f || f.startsWith(`${scope}/`));
+      const exitMap = new Map(
+        normalizedSourceFiles(root, handoff.exitSnapshot.files || [])
+          .filter((f) => inCheckScope(f.path))
+          .map((f) => [f.path, f])
+      );
+      const currMap = new Map(normalizedSourceFiles(root, current.files || []).map((f) => [f.path, f]));
+      const changedInCheck = [];
+      for (const f of new Set([...exitMap.keys(), ...currMap.keys()])) {
+        if (JSON.stringify(exitMap.get(f)) !== JSON.stringify(currMap.get(f))) {
+          changedInCheck.push(f);
+        }
+      }
+      if (changedInCheck.length > 0 && changedInCheck.every((f) => attributedPaths.has(f))) {
+        checkSourceFresh = true;
+      }
+    }
     const fresh =
       definitionFresh &&
-      result.sourceDigest === current.scopeDigest &&
+      checkSourceFresh &&
       result.environmentDigest === current.environmentDigest &&
       current.environment.every((item) => item.valueSha256 !== null);
 
@@ -445,6 +638,7 @@ export function projectPhase(root, plan, phase, handoff, options = {}) {
     checks,
     definitionFresh: definitionFresh && sourceFresh,
     requiredReview: phase.requiredReview,
+    reviewPolicy,
     reviewVerdict: selectedReview?.report?.status || selectedReview?.report?.verdict || (anyReview ? 'blocked' : null),
     reviewRequested: handoff.reviewRequest !== null && handoff.reviewRequest !== undefined,
     reviewFresh: Boolean(selectedReview?.fresh) && freshReviews.length <= 1,
@@ -455,7 +649,11 @@ export function projectPhase(root, plan, phase, handoff, options = {}) {
     blockingIssue,
   });
 
-  if (phase.requiredReview && (!selectedReview || !['APPROVED', 'pass'].includes(selectedReview.report?.status || selectedReview.report?.verdict))) {
+  if (
+    reviewPolicy !== 'deterministic-only' &&
+    phase.requiredReview &&
+    (!selectedReview || !['APPROVED', 'pass'].includes(selectedReview.report?.status || selectedReview.report?.verdict))
+  ) {
     note(
       'REVIEW_UNMET',
       `Phase requires independent review; current verdict is '${selectedReview?.report?.status || selectedReview?.report?.verdict || 'none'}' (expected 'APPROVED')`
@@ -471,7 +669,19 @@ export function projectPhase(root, plan, phase, handoff, options = {}) {
     note('BLOCKING_ISSUE', `Open blocking issue(s) prevent acceptance: ${blockers.join(', ')}`);
   }
 
-  if (diagnostics.some((item) => !['STALE_CHECK', 'STALE_PHASE_SOURCE', 'REVIEW_STALE', 'STALE_DEFINITION'].includes(item.code))) {
+  if (
+    diagnostics.some(
+      (item) =>
+        ![
+          'STALE_CHECK',
+          'STALE_PHASE_SOURCE',
+          'REVIEW_STALE',
+          'STALE_DEFINITION',
+          'DOWNSTREAM_SUPERSEDED',
+          'OVERLAPPING_DIRECTORY_SCOPE',
+        ].includes(item.code)
+    )
+  ) {
     axes.acceptance = 'open';
   }
 
@@ -493,6 +703,31 @@ export function projectPhase(root, plan, phase, handoff, options = {}) {
 }
 
 /**
+ * One phase entry in a derived plan-state/v1 document. The four status axes are
+ * schema-constrained: `implementation` planned|in-progress|implemented,
+ * `verification` not-run|pending|failed|passed, `review`
+ * not-requested|pending|blocked|rejected|approved, `acceptance` open|complete.
+ * @typedef {Object} ProjectedPhaseState
+ * @property {string} phaseId
+ * @property {?{ path: string, sha256: string }} selectedHandoffRef
+ * @property {string} implementation
+ * @property {string} verification
+ * @property {string} review
+ * @property {string} acceptance
+ */
+
+/**
+ * Derived runtime state document conforming to plan-state/v1.
+ * @typedef {Object} DerivedPlanState
+ * @property {'plan-state/v1'} schema
+ * @property {string} suiteId
+ * @property {number} revision
+ * @property {string} definitionSha256
+ * @property {string} updatedAt
+ * @property {ProjectedPhaseState[]} phases
+ */
+
+/**
  * Projects derived runtime state from manifest, handoffs, and checker reports.
  * Can be called with in-memory records (unit tests) or suite context.
  *
@@ -500,7 +735,7 @@ export function projectPhase(root, plan, phase, handoff, options = {}) {
  * @param {Array|Map|object} handoffs - Array or Map of handoff records
  * @param {Array|Map|object} [checkerReports] - Array or Map of checker report records
  * @param {object} [options] - Optional execution context { root, revision, updatedAt, definitionSha256, issues }
- * @returns {object} Conforming plan-state/v1 object
+ * @returns {DerivedPlanState} Conforming plan-state/v1 object
  */
 export function deriveState(manifest, handoffs = [], checkerReports = [], options = {}) {
   const handoffList = Array.isArray(handoffs)
@@ -570,6 +805,7 @@ export function deriveState(manifest, handoffs = [], checkerReports = [], option
           : 'pending';
 
     // Review assessment
+    const phasePolicy = effectiveReviewPolicy(phase);
     const relevantReports = reportList.filter(
       (r) =>
         r &&
@@ -593,8 +829,11 @@ export function deriveState(manifest, handoffs = [], checkerReports = [], option
       const selected = validReviews[0];
       const verdict = selected.status || selected.verdict;
       if (verdict === 'APPROVED' || verdict === 'pass') {
+        const hasHighCrit =
+          phasePolicy === 'fast-diff' &&
+          (selected.findings || []).some((f) => !f.resolved && (f.severity === 'high' || f.severity === 'critical'));
         const scorePass = selected.scoring ? selected.scoring.normalizedScore >= (selected.scoring.thresholdScore ?? 80) : true;
-        review = scorePass ? 'approved' : 'rejected';
+        review = scorePass && !hasHighCrit ? 'approved' : 'rejected';
       } else if (verdict === 'REJECTED' || verdict === 'fail' || verdict === 'REVISE') {
         review = 'rejected';
       } else if (verdict === 'ESCALATED' || verdict === 'blocked') {
@@ -609,12 +848,16 @@ export function deriveState(manifest, handoffs = [], checkerReports = [], option
 
     const blockingIssue = allIssues.some((issue) => issue.blockingPhaseIds?.includes(phase.phaseId));
     const humanApprovalValid = !phase.humanApprovalRequired || (handoff.approvalRefs && handoff.approvalRefs.length > 0);
+    const reviewGateOk =
+      phasePolicy === 'deterministic-only'
+        ? verification === 'passed' && review !== 'rejected' && review !== 'blocked'
+        : !phase.requiredReview || review === 'approved';
 
     const implementation = handoff.implementation || 'in-progress';
     const acceptance =
       implementation === 'implemented' &&
       verification === 'passed' &&
-      (!phase.requiredReview || review === 'approved') &&
+      reviewGateOk &&
       humanApprovalValid &&
       !blockingIssue
         ? 'complete'

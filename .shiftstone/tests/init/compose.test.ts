@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, expect, it } from 'vitest';
-import { composeArchetypes, parseArchetypeList } from '../../init/compose.js';
+import { classifyStackInput, composeArchetypes, parseArchetypeList } from '../../init/compose.js';
 import { validateComposition } from '../../init/validate-manifest.js';
 import { REPO_ROOT } from './workspace-fixture.js';
 
@@ -138,5 +138,58 @@ describe('4.12 — pack conflict resolution', () => {
     const forced = validateComposition(namespaced, { root, forceNamespace: true });
     expect(forced.ok).toBe(true);
     expect(namespaced.skills.map((s) => s.as).sort()).toEqual(['pack-a--routing', 'pack-b--routing']);
+  });
+});
+
+describe('Unit U10 — 4-Layer Stack Taxonomy Classifier', () => {
+  const availablePacks = [
+    'rr8-supabase-cf',
+    'nextjs-prisma-pg',
+    'fastapi-pg',
+    'go-chi-postgres',
+    'expo-react-native',
+    'sveltekit-supabase',
+  ];
+
+  it('TS-U10-01: resolves mixed stack strings across RR8, Next.js, and FastAPI archetypes with Layers 2-4', () => {
+    const rr8 = classifyStackInput(
+      'React Router 8, Supabase, Cloudflare R2, QStash, Dodo Payments, Razorpay, BYOK AI',
+      availablePacks,
+    );
+    expect(rr8.coreArchetype).toBe('rr8-supabase-cf');
+    expect(rr8.infrastructure).toEqual(expect.arrayContaining(['cloudflare-r2', 'qstash']));
+    expect(rr8.gateways).toEqual(expect.arrayContaining(['dodopayments', 'razorpay']));
+    expect(rr8.aiProviders).toEqual(expect.arrayContaining(['byok-ai']));
+
+    const nextjs = classifyStackInput(
+      'Next.js, Prisma, Postgres, Redis, Stripe, Resend, Anthropic',
+      availablePacks,
+    );
+    expect(nextjs.coreArchetype).toBe('nextjs-prisma-pg');
+    expect(nextjs.infrastructure).toContain('redis');
+    expect(nextjs.gateways).toEqual(expect.arrayContaining(['stripe', 'resend']));
+    expect(nextjs.aiProviders).toContain('anthropic');
+
+    const fastapi = classifyStackInput(
+      'FastAPI, PostgreSQL, QStash, OpenAI',
+      availablePacks,
+    );
+    expect(fastapi.coreArchetype).toBe('fastapi-pg');
+    expect(fastapi.infrastructure).toContain('qstash');
+    expect(fastapi.aiProviders).toContain('openai');
+  });
+
+  it('TS-U10-02: preserves coreArchetype and emits structured custom service entries for novel third-party services', () => {
+    const res = classifyStackInput(
+      'React Router 8, Supabase, AcmeVectorDB, HyperPayGateway',
+      availablePacks,
+    );
+    expect(res.coreArchetype).toBe('rr8-supabase-cf');
+    expect(res.customServices).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'AcmeVectorDB', custom: true }),
+        expect.objectContaining({ name: 'HyperPayGateway', custom: true }),
+      ]),
+    );
   });
 });

@@ -35,8 +35,14 @@ describe('Phase 6 workflow artifacts', () => {
     expect(howTo).toMatch(/\/ss-verify <task-id>/);
     expect(howTo).toMatch(/verified by <model-family> @ <score>/);
     expect(howTo).toMatch(/check-backlog-signoff\.js/);
-    const moc = await read('docs/backlog/MOC.md');
-    expect(moc).toMatch(/only\*\* after `\/ss-verify/);
+    const mocSeed = await read('.shiftstone/packs/rr8-supabase-cf/backlog-seed/MOC.md');
+    expect(mocSeed).toMatch(/only\*\* after `\/ss-verify/);
+    // docs/backlog/MOC.md is generated at init, so a Day-0 starter workspace has none;
+    // the seed above is the authored source of truth, the live file is checked when present.
+    if (existsSync(path.join(REPO_ROOT, 'docs', 'backlog', 'MOC.md'))) {
+      const moc = await read('docs/backlog/MOC.md');
+      expect(moc).toMatch(/only\*\* after `\/ss-verify/);
+    }
     const backlogSync = await read('.agents/skills/ss-backlog-sync/instructions.md');
     expect(backlogSync).toMatch(/not mark `\[x\]` directly/i);
     expect(backlogSync).toMatch(/Route candidate closures through `\/ss-verify/);
@@ -53,13 +59,13 @@ describe('Phase 6 workflow artifacts', () => {
     expect(readme).toMatch(/## 🛡️ Harness Ownership/);
     expect(readme).toMatch(/check-harness-ownership\.js/);
 
-    const rule = await read('.shiftstone/static-rules/governance.md');
+    const rule = await read('.shiftstone/path-scoped-rules/governance.md');
     expect(rule).toMatch(/activation: on-demand/);
     expect(rule).toMatch(/Pull request with checklist/);
     expect(rule).toMatch(/Solo degrade/);
 
     const global = await read('.shiftstone/static-rules/global.md');
-    expect(global).toMatch(/\| Harness changes .* \| `\.shiftstone\/static-rules\/governance\.md` \|/);
+    expect(global).toMatch(/\| Harness .* \| `\.shiftstone\/path-scoped-rules\/governance\.md` \|/);
   });
 
   it('6.7 — every knowledge bundle carries a log.md and the convention is declared in _config', async () => {

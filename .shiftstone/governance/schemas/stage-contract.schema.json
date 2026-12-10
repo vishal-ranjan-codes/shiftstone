@@ -23,7 +23,7 @@
     "planId": { "type": "string", "minLength": 3 },
     "title": { "type": "string", "minLength": 5 },
     "status": { "enum": ["planned", "in-progress", "completed", "blocked", "superseded"] },
-    "undeclaredInputPolicy": { "const": "amend-and-reload" },
+    "undeclaredInputPolicy": { "enum": ["amend-and-reload", "read-only-discovery"] },
     "inputs": {
       "type": "array",
       "minItems": 1,
@@ -32,7 +32,21 @@
         "required": ["path", "role", "requiredStatus"],
         "properties": {
           "path": { "type": "string", "minLength": 1 },
-          "role": { "enum": ["ssot-bible", "decision", "research", "prior-stage-output", "skill", "schema"] },
+          "role": {
+            "enum": [
+              "ssot-bible",
+              "decision",
+              "research",
+              "prior-stage-output",
+              "skill",
+              "schema",
+              "source-code",
+              "config",
+              "brand-tokens",
+              "backlog",
+              "test"
+            ]
+          },
           "requiredStatus": { "enum": ["active", "accepted", "completed"] }
         },
         "additionalProperties": false

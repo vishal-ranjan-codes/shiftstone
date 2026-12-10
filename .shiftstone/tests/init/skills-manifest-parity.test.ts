@@ -19,7 +19,7 @@ const ROOT = path.resolve(__dirname, '../../..');
 
 describe('Unit U13 — Manifest Registration & Multi-IDE Skill Parity (REQ-INIT-12)', () => {
   it('AC-U13-01: generate-skills-manifest recognizes ss-brand as first-party core skill', () => {
-    const result = generateSkillsManifest({ root: ROOT, quiet: true });
+    const result = generateSkillsManifest({ root: ROOT, quiet: true, dryRun: true });
     expect(result.skills).toBeDefined();
 
     const ssBrand = result.skills.find((s) => s.name === 'ss-brand');
@@ -27,6 +27,18 @@ describe('Unit U13 — Manifest Registration & Multi-IDE Skill Parity (REQ-INIT-
     expect(ssBrand?.pack).toBe('core');
     expect(ssBrand?.tier).toBe('manual-load');
     expect(ssBrand?.description).toContain('Full-spectrum branding');
+  });
+
+  it('TS-U13-03 (L1): a dry-run inspection leaves the tracked manifest byte-identical', () => {
+    const manifestPath = path.join(ROOT, '.shiftstone', 'context', 'skills-manifest.yaml');
+    const agentsPath = path.join(ROOT, 'AGENTS.md');
+    const before = [readFileSync(manifestPath), readFileSync(agentsPath)];
+
+    generateSkillsManifest({ root: ROOT, quiet: true, dryRun: true });
+
+    // The dual-repo parity gate compares this generated artifact byte for byte, and its only
+    // non-deterministic field is metadata.generated — a test that re-stamped it would fail that gate.
+    expect([readFileSync(manifestPath), readFileSync(agentsPath)]).toEqual(before);
   });
 
   it('AC-U13-02 & TS-U13-01: regenerates skills-manifest.yaml and AGENTS.md with zero errors', () => {
@@ -44,7 +56,8 @@ describe('Unit U13 — Manifest Registration & Multi-IDE Skill Parity (REQ-INIT-
     const agentsContent = readFileSync(agentsPath, 'utf8');
 
     expect(agentsContent).toContain('<!-- SKILL-INDEX:BEGIN -->');
-    expect(agentsContent).toContain('ss-brand');
+    expect(agentsContent).toContain('.shiftstone/context/skills-manifest.yaml');
+    expect(agentsContent).toContain(`${manifest.spec.skills.length} skills`);
     expect(agentsContent).toContain('<!-- SKILL-INDEX:END -->');
   });
 
@@ -89,7 +102,10 @@ describe('Unit U13 — Manifest Registration & Multi-IDE Skill Parity (REQ-INIT-
 
     for (const ssSkill of diskSsSkills) {
       expect(manifestSkillNames.has(ssSkill), `Manifest must include ${ssSkill}`).toBe(true);
-      expect(agentsContent, `AGENTS.md must list ${ssSkill}`).toContain(ssSkill);
+      expect(existsSync(path.join(agentsSkillsDir, ssSkill, 'SKILL.md'))).toBe(true);
+      expect(existsSync(path.join(agentsSkillsDir, ssSkill, 'instructions.md'))).toBe(true);
     }
+    expect(agentsContent).toContain(`${manifest.spec.skills.length} skills`);
+    expect(agentsContent).toContain('skills-manifest.yaml');
   });
 });

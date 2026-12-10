@@ -222,14 +222,16 @@ describe('Unit U11 — Domain-Aware Skill Curation (REQ-INIT-10, LOCK-INIT-12)',
       expect(existsSync(fullPath)).toBe(true);
     }
 
-    // Verify AGENTS.md Index reflects curated list
+    // Verify AGENTS.md Index pointer + curated skills-manifest.yaml reflect curated list
     const agentsMd = readFileSync(path.join(root, 'AGENTS.md'), 'utf8');
+    const manifestYaml = readFileSync(path.join(root, '.shiftstone', 'context', 'skills-manifest.yaml'), 'utf8');
     expect(agentsMd).toContain('<!-- SKILL-INDEX:BEGIN -->');
-    expect(agentsMd).not.toContain('- cloudflare-cron');
-    expect(agentsMd).not.toContain('- jobs');
-    expect(agentsMd).not.toContain('- cloudflare-r2');
-    expect(agentsMd).not.toContain('- storage');
-    expect(agentsMd).toContain('stack');
+    expect(agentsMd).toContain('skills-manifest.yaml');
+    expect(manifestYaml).not.toContain('name: cloudflare-cron');
+    expect(manifestYaml).not.toContain('name: jobs');
+    expect(manifestYaml).not.toContain('name: cloudflare-r2');
+    expect(manifestYaml).not.toContain('name: storage');
+    expect(manifestYaml).toContain('name: stack');
   });
 
   describe('Unit U18 — Dynamic Community Skill Discovery (REQ-INIT3-18, LOCK-INIT3-08)', () => {

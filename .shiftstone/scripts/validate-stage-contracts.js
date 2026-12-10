@@ -36,7 +36,20 @@ const BLOCKED_STATUSES = new Set(['superseded', 'deprecated', 'rejected', 'withd
 
 const STAGE_ID_PATTERN = /^STAGE-[0-9]{2}(-[a-z0-9-]+)?$/;
 const EXIT_CRITERIA_ID_PATTERN = /^EC-[0-9]{2}$/;
-const VALID_ROLES = new Set(['ssot-bible', 'decision', 'research', 'prior-stage-output', 'skill', 'schema']);
+const VALID_ROLES = new Set([
+  'ssot-bible',
+  'decision',
+  'research',
+  'prior-stage-output',
+  'skill',
+  'schema',
+  'source-code',
+  'config',
+  'brand-tokens',
+  'backlog',
+  'test',
+]);
+const VALID_UNDECLARED_POLICIES = new Set(['amend-and-reload', 'read-only-discovery']);
 const VALID_REQUIRED_STATUSES = new Set(['active', 'accepted', 'completed']);
 const VALID_ARTIFACT_TYPES = new Set(['code', 'schema', 'test', 'doc', 'report', 'migration']);
 const VALID_VERIFICATION_LEVELS = new Set(['L1', 'L1.5', 'L2', 'L3', 'L4', 'L5']);
@@ -152,11 +165,11 @@ export function validateStageContractContent(content, filePath, options = {}) {
     });
   }
 
-  if (frontmatter.undeclaredInputPolicy !== 'amend-and-reload') {
+  if (!VALID_UNDECLARED_POLICIES.has(frontmatter.undeclaredInputPolicy)) {
     violations.push({
       code: 'UNDECLARED_INPUT_POLICY_INVALID',
       file: relPath,
-      message: `undeclaredInputPolicy must be 'amend-and-reload' (got '${frontmatter.undeclaredInputPolicy}')`,
+      message: `undeclaredInputPolicy must be one of ${Array.from(VALID_UNDECLARED_POLICIES).join(', ')} (got '${frontmatter.undeclaredInputPolicy}')`,
     });
   }
 
@@ -393,6 +406,21 @@ export function validateStageContracts(options = {}) {
   let contractsChecked = 0;
 
   const templateOnly = Boolean(options.templateCheck);
+
+  if (options.suiteDir) {
+    const suiteAbs = path.isAbsolute(options.suiteDir) ? options.suiteDir : path.resolve(root, options.suiteDir);
+    const contextFiles = findContextMdFiles(suiteAbs);
+    for (const cPath of contextFiles) {
+      contractsChecked++;
+      const res = validateStageContractFile(cPath, { root });
+      violations.push(...res.violations);
+    }
+    return {
+      ok: violations.length === 0,
+      violations,
+      contractsChecked,
+    };
+  }
 
   if (templateOnly || options.checkTemplate !== false) {
     const templatePath = path.join(root, '.shiftstone', 'governance', 'stage-contract-template.md');

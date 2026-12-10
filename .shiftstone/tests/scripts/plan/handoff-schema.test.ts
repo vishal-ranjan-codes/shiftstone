@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import Ajv2020 from 'ajv/dist/2020.js';
+import { Ajv2020 } from 'ajv/dist/2020.js';
 
 const SHIFTSTONE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
@@ -179,5 +179,20 @@ describe('Unit U2 — Source-Bound Handoff Schema (plan-handoff/v1) & Fixtures (
       const check = d.checks.find((c: any) => c.result === 'blocked');
       check.exitCode = 2;
     });
+  });
+
+  it('AC-U2-01 (L1): accepts optional entryGitHead SHA or null on plan-handoff/v1', async () => {
+    const schema = await readJson('governance/schemas/plan-handoff-v1.schema.json');
+    const validHandoff = await readJson('tests/fixtures/planning/handoff-valid.json');
+    const ajv = createAjv();
+    const validate = ajv.compile(schema);
+
+    const withSha = structuredClone(validHandoff);
+    withSha.entryGitHead = 'a'.repeat(40);
+    expect(validate(withSha)).toBe(true);
+
+    const withNull = structuredClone(validHandoff);
+    withNull.entryGitHead = null;
+    expect(validate(withNull)).toBe(true);
   });
 });

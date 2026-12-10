@@ -31,6 +31,22 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.
 export const PREFLIGHT_RECEIPT_FILENAME = '.agent-preflight-receipt.json';
 export const RECEIPT_TTL_MS = 30 * 60 * 1000; // 30 minutes
 
+/**
+ * Receipt location for a run. Defaults to the workspace-root file the CLI writes, but callers may
+ * point at their own path: vitest runs files in separate forked processes, and two suites that
+ * both emit a receipt into the shared root file clobber each other's evidence at random.
+ *
+ * @param {string} root
+ * @param {string} [receiptPath] absolute, or relative to `root`. Falls back to
+ *   `PREFLIGHT_RECEIPT_PATH` so code paths without an option bag (the hook manager) stay injectable.
+ * @returns {string}
+ */
+export function resolveReceiptPath(root, receiptPath) {
+  const explicit = receiptPath || process.env.PREFLIGHT_RECEIPT_PATH;
+  if (!explicit) return path.join(root, PREFLIGHT_RECEIPT_FILENAME);
+  return path.isAbsolute(explicit) ? explicit : path.join(root, explicit);
+}
+
 /** Minimal glob matching: **, *, ? */
 export function matchGlob(pattern, file) {
   const pat = pattern.replace(/\\/g, '/');
@@ -301,7 +317,64 @@ export function searchCompoundingContext(keywords, root = ROOT) {
   return lessons;
 }
 
-/** Execute 4-Layer Pre-Flight Gate */
+/**
+ * @typedef {Object} PreflightResolvedRequirements
+ * @property {string[]} targets
+ * @property {Array<{pack: string, ruleId: string, description?: string}>} matchedRules
+ * @property {string[]} requiredSkills
+ * @property {string[]} requiredBibleDocs
+ */
+
+/**
+ * @typedef {Object} PreflightPriorLesson
+ * @property {string} type
+ * @property {string} id
+ * @property {string} [summary]
+ * @property {string} [lesson]
+ * @property {string} [title]
+ */
+
+/**
+ * @typedef {Object} PreflightReceipt
+ * @property {string} schemaVersion
+ * @property {string} timestamp
+ * @property {string} expiresAt
+ * @property {string[]} targetGlobs
+ * @property {string} [planSuite]
+ * @property {string} [targetPhase]
+ * @property {string} [planningDefinitionHash]
+ * @property {string[]} verifiedSkills
+ * @property {string[]} verifiedBibleDocs
+ * @property {string} verifyCmd
+ * @property {PreflightPriorLesson[]} priorLessons
+ * @property {string} receiptHash
+ */
+
+/**
+ * Discriminated (on `ok`) success arm: receipt is always emitted when the gate passes.
+ * @typedef {Object} PreflightSuccessResult
+ * @property {true} ok
+ * @property {PreflightReceipt} receipt
+ * @property {string} receiptPath
+ * @property {PreflightResolvedRequirements} resolved
+ * @property {PreflightPriorLesson[]} priorLessons
+ */
+
+/**
+ * Discriminated (on `ok`) refusal arm: every refusal path carries `code` and `violations`.
+ * @typedef {Object} PreflightFailureResult
+ * @property {false} ok
+ * @property {string} code
+ * @property {string} [message]
+ * @property {string[]} violations
+ * @property {PreflightResolvedRequirements} [resolved]
+ */
+
+/**
+ * Execute 4-Layer Pre-Flight Gate
+ * @param {Object} [options]
+ * @returns {PreflightSuccessResult|PreflightFailureResult}
+ */
 export function runPreflight(options = {}) {
   const root = options.root ? path.resolve(options.root) : ROOT;
   const targets = options.targets ? [...options.targets] : options.target ? [options.target] : [];
@@ -310,9 +383,9 @@ export function runPreflight(options = {}) {
   let verifyCmd = (options.verifyCmd || '').trim();
   const suite = options.suite || null;
   const phaseId = options.phase || null;
-  let planningDefinitionHash = null;
+  let planningDefinitionHash = options.planningDefinitionHash || null;
 
-  if (suite && phaseId) {
+  if (suite && phaseId && !options.skipManifestLookup) {
     const manifestPath = path.isAbsolute(suite)
       ? path.join(suite, 'plan-manifest.json')
       : path.join(root, suite, 'plan-manifest.json');
@@ -471,7 +544,7 @@ export function runPreflight(options = {}) {
   const receiptHash = sha256(JSON.stringify(receiptPayload));
   const fullReceipt = { ...receiptPayload, receiptHash };
 
-  const receiptPath = path.join(root, PREFLIGHT_RECEIPT_FILENAME);
+  const receiptPath = resolveReceiptPath(root, options.receiptPath);
   writeFileSync(receiptPath, JSON.stringify(fullReceipt, null, 2), 'utf8');
 
   return {
@@ -483,9 +556,61 @@ export function runPreflight(options = {}) {
   };
 }
 
+/**
+ * Emits a preflight receipt in-process for a resolved phase object (Tier 1 or Tier 2)
+ * without spawning a separate Node process.
+ */
+export function emitPreflightReceiptForPhase(root, suite, phase, options = {}) {
+  const effectiveRoot = root ? path.resolve(root) : ROOT;
+  const phaseObj = typeof phase === 'object' && phase !== null ? phase : { phaseId: String(phase || 'P1') };
+  const phaseId = phaseObj.phaseId || 'P1';
+
+  const manifestPath = path.isAbsolute(suite)
+    ? path.join(suite, 'plan-manifest.json')
+    : path.join(effectiveRoot, suite, 'plan-manifest.json');
+  const contextPath = path.isAbsolute(suite)
+    ? path.join(suite, 'CONTEXT.md')
+    : path.join(effectiveRoot, suite, 'CONTEXT.md');
+
+  let planningDefinitionHash = options.planningDefinitionHash || null;
+  if (!planningDefinitionHash) {
+    if (existsSync(manifestPath)) {
+      planningDefinitionHash = sha256(readFileSync(manifestPath, 'utf8'));
+    } else if (existsSync(contextPath)) {
+      planningDefinitionHash = sha256(readFileSync(contextPath, 'utf8'));
+    }
+  }
+
+  const targets = [
+    ...(phaseObj.sourcePaths || []),
+    ...(phaseObj.newSourcePaths || []),
+  ];
+  if (targets.length === 0 && phaseObj.contract) {
+    targets.push(phaseObj.contract);
+  }
+  if (targets.length === 0 && suite) {
+    targets.push(suite);
+  }
+
+  const cmds = (phaseObj.checks || [])
+    .filter((c) => c.runner)
+    .map((c) => [c.runner.executable, ...(c.runner.args || [])].join(' '));
+  const verifyCmd = (options.verifyCmd || cmds.join(' && ') || 'node --version').trim();
+
+  return runPreflight({
+    root: effectiveRoot,
+    targets: [...new Set(targets)],
+    verifyCmd,
+    suite,
+    phase: phaseId,
+    planningDefinitionHash,
+    skipManifestLookup: true,
+  });
+}
+
 /** Check existing receipt against a target file */
 export function checkReceipt(targetFile, root = ROOT, options = {}) {
-  const receiptPath = path.join(root, PREFLIGHT_RECEIPT_FILENAME);
+  const receiptPath = resolveReceiptPath(root, options.receiptPath);
   if (!existsSync(receiptPath)) {
     return {
       ok: false,

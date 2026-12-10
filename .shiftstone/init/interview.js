@@ -391,7 +391,7 @@ export function extractStructuredTraits(text = '') {
  *
  * @param {Record<string, any>} traitMatrix
  * @param {string} gateId
- * @returns {{ resolved: boolean, confidence: number, status: 'resolved' | 'partial' | 'unresolved', confirmation: string | null, clarifyingQuestion: string | null, gateQuestion: string | null }}
+ * @returns {{ resolved: boolean, confidence: number, status: 'resolved' | 'partial' | 'unresolved', confirmation: string | null, clarifyingQuestion: string | null, gateQuestion: string | null, palette_picker?: string }}
  */
 export function evaluateGateResolution(traitMatrix = {}, gateId = '') {
   let confidence = 0;

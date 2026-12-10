@@ -1,94 +1,53 @@
-# Phase Decomposition Guide: Tier 1 vs. Tier 2 Architectures
+# Phase Decomposition Guide: Tier 1 vs. Tier 2 & Thick Vertical Phases
 
-This guide defines how to size, slice, and structure implementation plans in the ShiftStone AI-Native Workspace Framework.
-
----
-
-## 1. Overview & Triage Heuristic
-
-Every feature, refactor, or upgrade must be classified into either Tier 1 or Tier 2 before drafting begins:
-
-```mermaid
-flowchart TD
-    Start["New Plan Request"] --> Count{"Estimated Units (U*)"}
-    Count -- "<= 8 units" --> Tier1["Tier 1: Single Stage Contract<br>(docs/plans/<id>/CONTEXT.md)"]
-    Count -- "> 8 units" --> Tier2["Tier 2: Multi-Phase Suite<br>(docs/plans/<suite>/README.md + phase-*.md)"]
-    Tier1 --> Budget1["Ceiling: <= 400 lines"]
-    Tier2 --> Budget2["README <= 150 lines<br>Each Phase <= 500 lines"]
-```
+Defines how to triage, size, and structure implementation plans in ShiftStone (`DEC-019`).
 
 ---
 
-## 2. Tier 1: Single Stage Plan (`docs/plans/<plan-id>/CONTEXT.md`)
+## 1. 5-Signal Triage Matrix (`plan.js triage`)
 
-Use Tier 1 when:
-- The task requires $\le 8$ discrete Plan Units.
-- The work touches a single subsystem or tightly coupled set of files.
-- The total execution time is expected to take 1–3 agent iterations.
+Run `node .shiftstone/scripts/plan.js triage --units <N> --files <F> [--intake-tokens <T>] [--worktrees] [--risk <low|standard|high>]` before scaffolding:
 
-### Structure:
-- Stored directly in `docs/plans/<plan-id>/CONTEXT.md`.
-- Opens with `stage-contract/v1` YAML frontmatter.
-- Contains the 5 standard markdown sections:
-  1. `## Human Effort` (Band: DIRECTION | AUTOMATED | ALIGNMENT)
-  2. `## Inputs` (Declared files with roles)
-  3. `## Process` (Numbered procedural steps)
-  4. `## Outputs` (Target deliverables)
-  5. `## Plan Units` (Embedded `U1`–`U8` definitions)
-- Maximum file size: **400 lines**.
+1. **Hard Tier-2 Triggers (any 1 forces Tier 2):**
+   - `units >= 9`
+   - `files >= 13`
+   - `realIntakeTokens > 4,500`
+   - `parallelWorktrees === true`
+2. **Soft Triggers (any 2 on 7–8 units forces Tier 2):**
+   - `files > 8` · `realIntakeTokens > 3,500` · `riskTier === "high"` · multi-surface boundary (`core` + `app`).
+3. **Clean Tier 1:** `<= 6` units and `<= 8` files (or `7–8` units with `< 2` soft triggers).
 
 ---
 
-## 3. Tier 2: Multi-Phase Suite (`docs/plans/<suite-name>/`)
+## 2. Tier 1: Single-File Stage Contract (`docs/plans/<plan-id>/CONTEXT.md`)
 
-Use Tier 2 when:
-- The task requires $> 8$ discrete Plan Units.
-- The work spans multiple subsystems, architectural layers (`core` + `pack`), or releases.
-- Execution is staged over multiple sessions or involves specialized maker/checker iterations.
-
-### Structure:
-1. **Suite Index (`docs/plans/<suite-name>/README.md`):**
-   - Maximum file size: **150 lines**.
-   - Contains executive summary, locked architectural decisions table, and Phase Index table.
-   - Includes Mermaid dependency graph between phases.
-   - Summarizes cumulative verification commands.
-2. **Phase Execution Files (`docs/plans/<suite-name>/phase-<N>-<slug>.md`):**
-   - Maximum file size: **500 lines per file**.
-   - Contains:
-     - Frontmatter with `type: plan`, `status: planned | in-progress | completed`, and dependency pointers.
-     - Section 1: Objective & Scope.
-     - Section 2: Plan Units (`plan-unit/v1` format).
-     - Section 3: Task Summary Table (`ID | Unit | Task | Target Files | Verification | Depends On`).
-     - Section 4: Phase Exit Criteria checklist.
-     - Section 5: Traceability & Research citations.
+- Stored in `docs/plans/<plan-id>/CONTEXT.md` (`stage-contract/v1` frontmatter, $\le 400$ lines).
+- Contains `## Human Effort`, `## Inputs`, `## Process`, `## Outputs`, `## Plan Units` (`U1`–`U8`).
+- `plan.js` synthesizes a **virtual graph** directly from `CONTEXT.md`—no `plan-manifest.json` boilerplate required unless opting in.
+- Executes in **1 Single Warm Agent** with zero subagent spawn overhead.
 
 ---
 
-## 4. Plan Unit Sizing Rules
+## 3. Tier 2: Thick Vertical Phases (`4–8` Units Per Phase)
 
-1. **Atomicity:** Each unit `U*` must represent a single, cohesive change that can be independently verified by running its `verificationCommand`.
-2. **File Target Ceiling:** A single unit should rarely target more than 5–7 files. If more are needed, split into multiple units.
-3. **Traceability:** Never introduce an acceptance criterion without mapping it to a declared requirement ID (`UG-*` or `REQ-*`).
+- Stored in `docs/plans/<suite-name>/README.md` ($\le 150$ lines) + `phase-<N>-<slug>.md` ($\le 500$ lines) + `plan-manifest.json` (generated via `plan.js scaffold-manifest`).
+- **Thick Vertical Phase Rule:** Slice Tier 2 suites into **4–8 cohesive units per phase** (not 1–2 unit micro-phases). This caps shift-change spawn tax while staying cleanly inside the `<= 4,500` true disk intake ceiling.
+- Each `phase-<N>-<slug>.md` includes `type: plan` frontmatter, Objective & Scope, Plan Units (`AC-*`, `TS-*`, `riskTier`, `tddMode`), Exit Criteria, and Research Traceability.
 
 ---
 
-## 5. Ephemeral Worker Sizing & Parallel Feasibility
+## 4. Plan Unit Sizing, File-Specific Scopes & Holdouts
 
-In the Autonomous Governor architecture, phases are executed by freshly spawned, ephemeral subagents:
+1. **Atomicity & Target Ceiling:** Each unit `U*` maps 100% of its `requirementIds` to `AC-*` and targets $\le 5\text{–}7$ files.
+2. **File-Specific `sourcePaths` & `newSourcePaths`:**
+   - Declare **file-specific `sourcePaths`** (e.g., `[".shiftstone/scripts/lib/plan-state.js"]`), never broad directories (e.g., `[".shiftstone/scripts"]`), to avoid `OVERLAPPING_DIRECTORY_SCOPE` lint errors.
+   - Declare files that do not exist yet at `begin` in **`newSourcePaths`** so `snapshot()` tracks pending creations cleanly without `MISSING_SCOPE_PATH`.
+3. **Holdout Exclusion:** Never place `.shiftstone/governance/holdouts/**` or `docs/plans/*/holdouts/**` inside worker `sourcePaths` or `readTargets` (`HOLDOUT_LEAK_BLOCKED`).
+4. **True Intake Ceiling ($\le 4,500$ tokens):** `plan.js lint` measures prompt skeleton + phase spec + predecessor `summary.md` + `progress.md` + actual disk bytes of `readTargets`. If `> 4,500` tokens, split into sub-phases (`phase-1a.md`, `phase-1b.md`) or narrow `readTargets` to `#Lstart-Lend` line ranges.
 
-1. **Intake Ceiling ($\le 4,500$ tokens):**
-   - Size phases so that all `readTargets` (the stage contract, target file interfaces, and predecessor handoffs) fit comfortably under the $\le 4,500$ token resumption intake limit.
-   - If a phase's declared `sourcePaths` and contracts exceed 4,500 tokens of reading context, split into sub-phases (e.g., `phase-1a.md`, `phase-1b.md`).
+---
 
-2. **Parallel Worktree Feasibility:**
-   - When authoring `plan-manifest.json`, evaluate whether adjacent phases touch completely disjoint `sourcePaths`.
-   - Phases with disjoint `sourcePaths` and no mutual dependencies (`dependsOn: []`) can execute concurrently in isolated git worktrees (`orch/phase-<id>`).
-   - If two phases touch shared directories or files, declare an explicit dependency (`dependsOn: [{ phaseId: "P1", requires: "complete" }]`) to force deterministic sequential execution.
+## 5. Role-Aware Distribution Sync (`DEC-014`)
 
-3. **Orchestration Configuration:**
-   - Manifests may configure execution parameters via `.shiftstone/governance/schemas/orchestration-config-v1.schema.json`:
-     - `executionMode`: `"sequential-ephemeral"` (default) or `"parallel-worktree"`.
-     - `workerIntakeMaxTokens`: default `4500`.
-     - `stagnationRetries`: default `3`.
-     - `parallelCheckers`: array of read-only lenses to run concurrently post-implementation.
-
+Inspect `.shiftstone/governance/workspace-manifest.json` (`spec.workspaceRole`) and root `package.json` (`migrate:framework` / `verify:migration`):
+- In `engineering-hub` when touching `.shiftstone/**`, `.agents/skills/ss-*`, `bin/**`, or `packs/**`, append a terminal **Distribution Sync & Child Verification** unit (`Tier 1`) or closing phase (`Tier 2`) running `npm run migrate:framework` (plus `--smoke` on `init*`/starter edits). Child repos skip cleanly.

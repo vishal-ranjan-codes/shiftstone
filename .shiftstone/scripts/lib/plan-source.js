@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { resolveRepoPath } from './plan-schema.js';
 
 export const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -136,10 +136,51 @@ export function dirtyPaths(root) {
   return items.sort((a, b) => a.path.localeCompare(b.path) || a.state.localeCompare(b.state));
 }
 
+const TOOL_PROBES = {
+  'npm-version': ['npm', ['--version']],
+  'pnpm-version': ['pnpm', ['--version']],
+  'python-version': ['python', ['--version']],
+};
+
+/** @type {Map<string, ?string>} */
+const probeCache = new Map();
+
+/**
+ * Resolves a toolchain version key by asking the tool itself, so a check can pin the runtime it
+ * claims to require. Only the toolchain keys in this table are probeable; run-scoped keys
+ * (`site-url-id`, `fixture-version`, `served-assets-digest`) stay caller-supplied and null until
+ * supplied. Results are cached because the snapshot helper runs on every status and seal call.
+ *
+ * @param {string} key
+ * @returns {?string}
+ */
+function probeToolVersion(key) {
+  if (probeCache.has(key)) return probeCache.get(key) ?? null;
+  const spec = TOOL_PROBES[key];
+  let value = null;
+  if (spec) {
+    // Windows resolves .cmd shims only through a shell; the command is a literal here, never
+    // caller-supplied, so it is passed as one string instead of triggering the args+shell warning.
+    const res =
+      process.platform === 'win32'
+        ? spawnSync(`${spec[0]} ${spec[1].join(' ')}`, { shell: true, windowsHide: true, timeout: 15000, encoding: 'utf8' })
+        : spawnSync(spec[0], spec[1], { windowsHide: true, timeout: 15000, encoding: 'utf8' });
+    if (res.status === 0) {
+      value = `${res.stdout || ''}${res.stderr || ''}`.split(/\r?\n/).map((line) => line.trim()).find(Boolean) || null;
+    }
+  }
+  probeCache.set(key, value);
+  return value;
+}
+
 export function environmentState(keys = [], values = {}) {
   return [...new Set(keys)].sort().map((key) => {
     if (!environmentKeys.has(key)) throw new Error(`Environment key is not allowlisted: ${key}`);
-    const value = Object.hasOwn(values, key) ? values[key] : key === 'node-version' ? process.version : null;
+    const value = Object.hasOwn(values, key)
+      ? values[key]
+      : key === 'node-version'
+        ? process.version
+        : probeToolVersion(key);
     if (value !== null && typeof value !== 'string') {
       throw new Error(`Environment metadata must be a string: ${key}`);
     }
@@ -148,11 +189,40 @@ export function environmentState(keys = [], values = {}) {
 }
 
 /**
+ * One inventoried file inside a source snapshot.
+ * @typedef {Object} SourceFileEntry
+ * @property {string} path                Repo-relative POSIX path.
+ * @property {boolean} tracked            True when the path is in the git index, or deleted with provenance.
+ * @property {?string} worktreeSha256     Digest of the masked worktree bytes; null when the file is absent.
+ * @property {?string} indexBlob          Git index blob OID; null when the path is untracked.
+ */
+
+/**
+ * One allowlisted environment observation recorded inside a source snapshot.
+ * @typedef {Object} EnvironmentEntry
+ * @property {string} key                 Allowlisted environment key.
+ * @property {?string} valueSha256        Digest of the raw string value; null when the key is unset, unprobeable, or its tool is absent.
+ */
+
+/**
+ * Source-bound snapshot: the content identity of a declared scope at one moment.
+ * @typedef {Object} SourceSnapshot
+ * @property {?string} head               `HEAD` commit SHA, or null on a repository without commits.
+ * @property {?string} branch             Current branch name, or null when detached.
+ * @property {string[]} scopePaths        Deduplicated, sorted scope paths (declared + pending creations).
+ * @property {string} scopeDigest         Content digest of the scoped inventory.
+ * @property {string} environmentDigest   Digest of the `environment` observations.
+ * @property {SourceFileEntry[]} files    Inventory of scoped files, sorted by path.
+ * @property {EnvironmentEntry[]} environment Allowlisted environment observations.
+ */
+
+/**
  * Captures source snapshot over declared scope paths.
  * @param {string} root
  * @param {string[]} scopePaths
- * @param {object} [options]
- * @returns {object}
+ * @param {{ keys?: string[], values?: Record<string, string>, previousFiles?: SourceFileEntry[],
+ *   pendingCreationPaths?: string[], maxFiles?: number, maxBytes?: number }} [options]
+ * @returns {SourceSnapshot}
  */
 export function captureSourceSnapshot(
   root,
@@ -161,15 +231,19 @@ export function captureSourceSnapshot(
     keys = [],
     values = {},
     previousFiles = [],
+    pendingCreationPaths = [],
     maxFiles = 10000,
     maxBytes = 268435456,
   } = {}
 ) {
-  const scopes = [...new Set(scopePaths)].sort();
+  const pendingSet = new Set(pendingCreationPaths);
+  const scopes = [...new Set([...scopePaths, ...pendingCreationPaths])].sort();
   const names = new Set();
   const index = gitIndex(root);
   const dirty = dirtyPaths(root);
   const inside = (file) => scopes.some((scope) => scope === '.' || file === scope || file.startsWith(`${scope}/`));
+  const isPendingPath = (file) =>
+    pendingSet.has(file) || [...pendingSet].some((p) => p === '.' || file.startsWith(`${p}/`));
 
   function permitted(file, explicit) {
     if (secretPath(file)) {
@@ -180,7 +254,7 @@ export function captureSourceSnapshot(
       if (explicit) throw new Error(`Excluded source path: ${file}`);
       return false;
     }
-    return explicit || !file.split('/').some((part) => generated.has(part.toLowerCase()));
+    return explicit || isPendingPath(file) || !file.split('/').some((part) => generated.has(part.toLowerCase()));
   }
 
   function expand(file, explicit = false) {
@@ -194,6 +268,7 @@ export function captureSourceSnapshot(
         ...previousFiles.filter((item) => item.tracked || item.worktreeSha256 !== null).map((item) => item.path),
       ];
       if (!known.some((name) => name === file || name.startsWith(`${file}/`))) {
+        if (isPendingPath(file)) return;
         throw new Error(`Required source path never existed or lacks deletion provenance: ${file}`);
       }
       if (known.includes(file)) names.add(file);

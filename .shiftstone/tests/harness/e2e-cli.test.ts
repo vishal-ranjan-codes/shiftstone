@@ -39,11 +39,14 @@ function runCli(args: string[], cwd = REPO_ROOT): Promise<CliResult> {
 }
 
 describe('CLI E2E — the 3 reference loops reach correct terminal states (task 1.10)', () => {
-  it('diagnose-loop exits 0 with TERMINAL: no_op on a clean tree', async () => {
+  // diagnose-loop is actuation: /goal with no execution.turn_command, so the shell
+  // executor must refuse rather than fake a run; no_op is covered by the
+  // command-actuated flywheel loop (tests/evals/flywheel.test.ts).
+  it('diagnose-loop refuses shell actuation and points at the agent runner', async () => {
     const res = await runCli(['run', 'diagnose-loop']);
-    expect(res.stdout).toContain('TERMINAL: no_op');
-    expect(res.stdout).toContain('typecheck already passes');
-    expect(res.status).toBe(0);
+    expect(res.stdout).toContain('TERMINAL: blocked');
+    expect(res.stdout).toContain('agent-actuated');
+    expect(res.status).toBe(1);
   }, 180_000);
 
   it('schema-sync-loop exits 1 with TERMINAL: blocked when Supabase is not configured', async () => {

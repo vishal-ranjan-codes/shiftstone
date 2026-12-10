@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -17,7 +18,9 @@ describe('Unit U12 — Preflight Gate & Anti-Gaming Integration with Plan Lifecy
   const syntheticSuiteDir = path.join(FIXTURES_DIR, 'mock-preflight-suite');
   const manifestPath = path.join(syntheticSuiteDir, 'plan-manifest.json');
   const testFilePath = path.join(syntheticSuiteDir, 'sample.test.ts');
-  const receiptPath = path.join(WORKSPACE_ROOT, PREFLIGHT_RECEIPT_FILENAME);
+  // The receipt is a workspace-root singleton, and two other suites assert on it concurrently.
+  const isolatedReceiptDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shiftstone-u12-'));
+  const receiptPath = path.join(isolatedReceiptDir, PREFLIGHT_RECEIPT_FILENAME);
 
   // Setup synthetic suite before tests
   const setupSyntheticSuite = () => {
@@ -71,11 +74,7 @@ describe('Unit U12 — Preflight Gate & Anti-Gaming Integration with Plan Lifecy
   };
 
   const cleanupSyntheticSuite = () => {
-    if (fs.existsSync(receiptPath)) {
-      try {
-        fs.unlinkSync(receiptPath);
-      } catch {}
-    }
+    fs.rmSync(isolatedReceiptDir, { recursive: true, force: true });
     if (fs.existsSync(syntheticSuiteDir)) {
       try {
         fs.rmSync(syntheticSuiteDir, { recursive: true, force: true });
@@ -88,6 +87,7 @@ describe('Unit U12 — Preflight Gate & Anti-Gaming Integration with Plan Lifecy
     try {
       const res = runPreflight({
         root: WORKSPACE_ROOT,
+        receiptPath,
         suite: '.shiftstone/tests/fixtures/mock-preflight-suite',
         phase: 'P1',
         target: '.shiftstone/tests/fixtures/mock-preflight-suite/sample.ts',
@@ -95,6 +95,8 @@ describe('Unit U12 — Preflight Gate & Anti-Gaming Integration with Plan Lifecy
       });
 
       expect(res.ok).toBe(true);
+      // Discriminated-union narrowing (preflight succeeded per the assertion above).
+      if (!res.ok) throw new Error(`Preflight unexpectedly refused: ${res.code}`);
       expect(res.receipt).toBeDefined();
       expect(res.receipt.planSuite).toBe('.shiftstone/tests/fixtures/mock-preflight-suite');
       expect(res.receipt.targetPhase).toBe('P1');
@@ -103,7 +105,8 @@ describe('Unit U12 — Preflight Gate & Anti-Gaming Integration with Plan Lifecy
       // Verify receipt on disk
       const receiptCheck = checkReceipt(
         '.shiftstone/tests/fixtures/mock-preflight-suite/sample.ts',
-        WORKSPACE_ROOT
+        WORKSPACE_ROOT,
+        { receiptPath }
       );
       expect(receiptCheck.ok).toBe(true);
       expect(receiptCheck.receipt.targetPhase).toBe('P1');
@@ -120,6 +123,7 @@ describe('Unit U12 — Preflight Gate & Anti-Gaming Integration with Plan Lifecy
     try {
       const res = runPreflight({
         root: WORKSPACE_ROOT,
+        receiptPath,
         suite: '.shiftstone/tests/fixtures/mock-preflight-suite',
         phase: 'P1',
         target: 'some/unauthorized/outside/path.ts',
@@ -127,6 +131,8 @@ describe('Unit U12 — Preflight Gate & Anti-Gaming Integration with Plan Lifecy
       });
 
       expect(res.ok).toBe(false);
+      // Discriminated-union narrowing (preflight refused per the assertion above).
+      if (res.ok) throw new Error('Preflight unexpectedly accepted an out-of-scope target');
       expect(res.code).toMatch(/TARGET_OUTSIDE_PHASE_SCOPE|PREFLIGHT_GATE_FAILED/);
       expect(
         res.violations.some((v: string) => v.toLowerCase().includes('outside declared phase'))

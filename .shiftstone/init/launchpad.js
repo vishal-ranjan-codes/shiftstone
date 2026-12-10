@@ -12,9 +12,9 @@
  *   - Unit U12
  */
 
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { loadPipeline } from './pipeline-runner.js';
+import { loadPipeline, runRuntimeSmokeGate } from './pipeline-runner.js';
 import { createReceipt, writeReceipt } from './receipt.js';
 import { loadState } from './session-state.js';
 
@@ -67,8 +67,8 @@ export const SKIPPED_STEP_METADATA = {
  *
  * @param {Object} [options]
  * @param {string} [options.root] - Workspace root directory.
- * @param {Record<string, any>} [options.state] - Session state (or loaded from disk).
- * @param {Array<Record<string, any>>} [options.pipeline] - Pipeline steps (or loaded from registry).
+ * @param {Record<string, any>|null} [options.state] - Session state (or loaded from disk).
+ * @param {Array<Record<string, any>>|null} [options.pipeline] - Pipeline steps (or loaded from registry).
  * @returns {{
  *   deferred_setup: Array<Record<string, any>>,
  *   core_lifecycle_actions: Array<Record<string, any>>,
@@ -118,6 +118,20 @@ export function generateLaunchpad({
     }
   }
 
+  // Detect Day-1 product plan suite (docs/plans/phase-1-<slug>/)
+  let dayOnePlanPath = contextData.dayOnePlanPath || null;
+  if (!dayOnePlanPath) {
+    const plansDir = path.join(root, 'docs', 'plans');
+    if (existsSync(plansDir)) {
+      const phase1Dir = readdirSync(plansDir, { withFileTypes: true }).find(
+        (d) => d.isDirectory() && d.name.startsWith('phase-1-')
+      );
+      if (phase1Dir) {
+        dayOnePlanPath = `docs/plans/${phase1Dir.name}`;
+      }
+    }
+  }
+
   // Adjust dev command to match project package manager
   const devCommand = pm === 'npm' ? 'npm run dev' : pm === 'yarn' ? 'yarn dev' : 'pnpm dev';
   const lifecycleActions = CORE_LIFECYCLE_ACTIONS.map((item) => {
@@ -126,6 +140,16 @@ export function generateLaunchpad({
     }
     return { ...item };
   });
+
+  if (dayOnePlanPath) {
+    lifecycleActions.unshift({
+      command: `/ss-execute-plan ${dayOnePlanPath}`,
+      title: 'Execute Day-1 Product Implementation Plan',
+      action: `Execute Phase 1 product implementation plan (${dayOnePlanPath}) with bounded context and TDD`,
+      timing: 'Immediately (Start here)',
+      rationale: 'Begins building your product directly from the synthesized Phase 1 plan suite.',
+    });
+  }
 
   const suggestedNextSteps = [...deferred, ...lifecycleActions];
 
@@ -251,23 +275,33 @@ export function injectLaunchpadIntoAgentsMd(root = process.cwd(), launchpadData)
 }
 
 /**
+ * @typedef {Object} LaunchpadFinalization
+ * @property {Record<string, any>} [launchpad]   Generated launchpad data (absent when the smoke gate halts).
+ * @property {Record<string, any>} [receipt]     Permanent workspace init receipt (absent when halted).
+ * @property {string} [receiptPath]              Path of the written receipt (absent when halted).
+ * @property {string} [markdown]                 Rendered launchpad markdown (absent when halted).
+ * @property {boolean} [halted]                  True only when `runSmokeGate` failed before finalization.
+ * @property {number} [exitCode]                 Smoke gate exit code (halted runs only).
+ * @property {Record<string, any>} [smokeGate]   Smoke gate outcome descriptor (smoke-gated runs only).
+ */
+
+/**
  * Finalizes the launchpad at the end of initialization: generates launchpad data,
  * writes `.workspace-init-receipt.json`, updates `AGENTS.md`, and returns markdown.
+ * When `runSmokeGate` is set, the result is a Promise resolved after the gate runs,
+ * and finalization is skipped (receipt/state purged) if the gate fails.
  *
  * @param {Object} options
  * @param {string} [options.root] - Workspace root directory.
- * @param {Record<string, any>} [options.state] - Final session state.
- * @param {Array<Record<string, any>>} [options.pipeline] - Step pipeline.
+ * @param {Record<string, any>|null} [options.state] - Final session state.
+ * @param {Array<Record<string, any>>|null} [options.pipeline] - Step pipeline.
  * @param {string[]} [options.curatedSkills] - Retained curated skills.
  * @param {string[]} [options.excludedSkills] - Pruned excluded skills.
  * @param {any} [options.composition] - Composition metadata.
  * @param {Record<string, any>} [options.answers] - Interview answers.
- * @returns {{
- *   launchpad: Record<string, any>,
- *   receipt: Record<string, any>,
- *   receiptPath: string,
- *   markdown: string,
- * }}
+ * @param {boolean} [options.runSmokeGate] - Run the runtime smoke gate before materializing the receipt.
+ * @param {Record<string, any>} [options.smokeGateOptions] - Options forwarded to `runRuntimeSmokeGate`.
+ * @returns {LaunchpadFinalization | Promise<LaunchpadFinalization>}
  */
 export function finalizeLaunchpad({
   root = process.cwd(),
@@ -277,29 +311,52 @@ export function finalizeLaunchpad({
   excludedSkills = [],
   composition = null,
   answers = {},
+  runSmokeGate = false,
+  smokeGateOptions = {},
 } = {}) {
-  const currentState = state || loadState(root) || {};
-  const currentPipeline = pipeline || loadPipeline();
-  const launchpad = generateLaunchpad({ root, state: currentState, pipeline: currentPipeline });
+  const finish = () => {
+    const currentState = state || loadState(root) || {};
+    const currentPipeline = pipeline || loadPipeline();
+    const launchpad = generateLaunchpad({ root, state: currentState, pipeline: currentPipeline });
 
-  const receipt = createReceipt({
-    root,
-    state: currentState,
-    launchpad,
-    curatedSkills,
-    excludedSkills,
-    composition,
-    answers,
-  });
+    const receipt = createReceipt({
+      root,
+      state: currentState,
+      launchpad,
+      curatedSkills,
+      excludedSkills,
+      composition,
+      answers,
+    });
 
-  const receiptPath = writeReceipt(root, receipt);
-  injectLaunchpadIntoAgentsMd(root, launchpad);
-  const markdown = renderLaunchpadMarkdown(launchpad);
+    const receiptPath = writeReceipt(root, receipt);
+    injectLaunchpadIntoAgentsMd(root, launchpad);
+    const markdown = renderLaunchpadMarkdown(launchpad);
 
-  return {
-    launchpad,
-    receipt,
-    receiptPath,
-    markdown,
+    return {
+      launchpad,
+      receipt,
+      receiptPath,
+      markdown,
+    };
   };
+
+  if (runSmokeGate) {
+    return (async () => {
+      const smokeGate = await runRuntimeSmokeGate({ root, ...smokeGateOptions });
+      if (!smokeGate.passed) {
+        return {
+          halted: true,
+          exitCode: smokeGate.exitCode || 1,
+          smokeGate,
+        };
+      }
+      return {
+        ...finish(),
+        smokeGate,
+      };
+    })();
+  }
+
+  return finish();
 }

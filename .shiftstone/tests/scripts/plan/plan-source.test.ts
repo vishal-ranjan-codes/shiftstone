@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
@@ -134,6 +135,32 @@ Human written scope.
     expect(env[0].valueSha256).toMatch(/^[a-f0-9]{64}$/);
   });
 
+  it('TS-U8-05 (L1): declared toolchain keys are observable, run-scoped keys stay caller-supplied', () => {
+    const byKey = Object.fromEntries(
+      environmentState(['pnpm-version', 'npm-version', 'python-version', 'site-url-id']).map((item) => [
+        item.key,
+        item.valueSha256,
+      ]),
+    );
+
+    // A check whose receipt freshness depends on `pnpm-version` must not be permanently unfresh:
+    // the key resolves whenever the tool exists, and the probe agrees with the tool's own presence.
+    const pnpmPresent = spawnSync('pnpm', ['--version'], { shell: true, encoding: 'utf8' }).status === 0;
+    expect(byKey['pnpm-version'] !== null).toBe(pnpmPresent);
+    expect(byKey['npm-version'] !== null).toBe(true);
+
+    // site-url-id describes a deployed target, not this machine, so nothing may invent it.
+    expect(byKey['site-url-id']).toBeNull();
+  });
+
+  it('TS-U8-06 (L1): caller-supplied environment values win over the probe, and probes are stable', () => {
+    const override = environmentState(['pnpm-version'], { 'pnpm-version': 'caller-wins' });
+    expect(override[0].valueSha256).toBe(sha256(Buffer.from('caller-wins')));
+
+    const [first, second] = [environmentState(['pnpm-version'])[0], environmentState(['pnpm-version'])[0]];
+    expect(second.valueSha256).toBe(first.valueSha256);
+  });
+
   it('rejects secret and excluded paths', () => {
     const { root, cleanup } = makeSandbox();
     try {
@@ -189,6 +216,43 @@ Human written scope.
       const items = preservationInventory(root, null, null);
       expect(Array.isArray(items)).toBe(true);
       expect(items.every((i) => i.action === 'preserve')).toBe(true);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('TS-U3-01 (L1): captureSourceSnapshot handles pendingCreationPaths before and after directory creation', () => {
+    const { root, cleanup } = makeSandbox();
+    try {
+      write(root, 'src/index.ts', 'export const a = 1;\n');
+
+      // Before asset directory exists: should not throw
+      const before = captureSourceSnapshot(root, ['src'], {
+        pendingCreationPaths: ['public/assets', 'src/new-file.ts'],
+      });
+      expect(before.files.map((f) => f.path)).toEqual(['src/index.ts']);
+
+      // Empty directory created: should not throw
+      fs.mkdirSync(path.join(root, 'public/assets'), { recursive: true });
+      const emptyDirSnap = captureSourceSnapshot(root, ['src'], {
+        pendingCreationPaths: ['public/assets', 'src/new-file.ts'],
+      });
+      expect(emptyDirSnap.files.map((f) => f.path)).toEqual(['src/index.ts']);
+
+      // Files created inside asset directory and new-file.ts
+      write(root, 'public/assets/logo.svg', '<svg></svg>');
+      write(root, 'public/assets/nested/icon.png', 'pngdata');
+      write(root, 'src/new-file.ts', 'export const b = 2;\n');
+
+      const after = captureSourceSnapshot(root, ['src'], {
+        pendingCreationPaths: ['public/assets', 'src/new-file.ts'],
+      });
+      expect(after.files.map((f) => f.path)).toEqual([
+        'public/assets/logo.svg',
+        'public/assets/nested/icon.png',
+        'src/index.ts',
+        'src/new-file.ts',
+      ]);
     } finally {
       cleanup();
     }

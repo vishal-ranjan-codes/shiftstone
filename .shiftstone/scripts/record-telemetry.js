@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const TELEMETRY_DIR = path.join(ROOT, '.logs', 'telemetry');
 export const TELEMETRY_FILE = path.join(TELEMETRY_DIR, 'flywheel.jsonl');
+export const PLAN_RUNS_FILE = path.join(ROOT, 'observability', 'runs', 'plan-runs.jsonl');
 
 export const VALID_TERMINAL_STATES = ['success', 'no_op', 'blocked', 'stalled', 'exhausted', 'failed'];
 export const VALID_STEP_OUTCOMES = ['passed', 'failed', 'blocked', 'skipped', 'no_op'];
@@ -247,6 +248,47 @@ export function recordTelemetry(entry, options = {}) {
   const line = JSON.stringify(entry) + '\n';
   appendFileSync(filePath, line, 'utf8');
   return { ok: true, line: entry };
+}
+
+/**
+ * Appends a schema-valid telemetry/v1 plan run record into .shiftstone/observability/runs/plan-runs.jsonl.
+ */
+export function recordPlanRunTelemetry(entry = {}, options = {}) {
+  const root = options.root ? path.resolve(options.root) : path.resolve(ROOT, '..');
+  const filePath = options.filePath || path.join(root, '.shiftstone', 'observability', 'runs', 'plan-runs.jsonl');
+
+  const wallClockMs = Math.max(0, Math.round(Number(entry.wall_clock_ms ?? entry.durationMs ?? 0) || 0));
+  const turns = Math.max(1, Math.round(Number(entry.turns ?? entry.iterations ?? 1) || 1));
+  const totalTokens = Number.isInteger(entry.totalTokens) && entry.totalTokens >= 0 ? entry.totalTokens : 0;
+  const costUsd = typeof entry.costUsd === 'number' && entry.costUsd >= 0 ? entry.costUsd : 0;
+
+  const record = {
+    schemaVersion: 'telemetry/v1',
+    timestamp: entry.timestamp || new Date().toISOString(),
+    runId: entry.runId || `plan-${entry.suiteId || 'suite'}-${entry.phaseId || 'P1'}-${Date.now()}`,
+    trialId: entry.trialId || `${entry.suiteId || 'suite'}:${entry.phaseId || 'P1'}`,
+    pack: entry.pack || 'core',
+    loopPattern: entry.loopPattern || 'A_define_done',
+    iterations: turns,
+    terminalState: entry.terminalState || 'success',
+    brakeTriggered: entry.brakeTriggered ?? null,
+    checkerNormalizedScore: entry.checkerNormalizedScore ?? null,
+    totalTokens,
+    costUsd,
+    durationMs: wallClockMs,
+    suiteId: entry.suiteId || 'unknown',
+    phaseId: entry.phaseId || 'P1',
+    tier: entry.tier ?? 2,
+    riskTier: entry.riskTier || 'standard',
+    accepted_changes: entry.accepted_changes ?? 1,
+    wall_clock_ms: wallClockMs,
+    turns,
+    ...(typeof entry.cache_read_tokens === 'number' ? { cache_read_tokens: entry.cache_read_tokens } : {}),
+    ...(typeof entry.cache_write_tokens === 'number' ? { cache_write_tokens: entry.cache_write_tokens } : {}),
+    ...(typeof entry.kv_cache_hit_rate === 'number' ? { kv_cache_hit_rate: entry.kv_cache_hit_rate } : {}),
+  };
+
+  return recordTelemetry(record, { filePath });
 }
 
 /**

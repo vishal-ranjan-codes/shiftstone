@@ -2,7 +2,8 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import Ajv2020 from 'ajv/dist/2020.js';
+import { Ajv2020 } from 'ajv/dist/2020.js';
+import { dependencyReady, projectionAxes } from '../../../scripts/lib/plan-state.js';
 
 const SHIFTSTONE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
@@ -40,20 +41,29 @@ function referenceProjection(input: any) {
     pass: 'approved',
     REJECTED: 'rejected',
     fail: 'rejected',
+    REVISE: 'rejected',
     blocked: 'blocked',
+    ESCALATED: 'blocked',
   };
 
-  const review = input.reviewVerdict === null
-    ? input.reviewRequested
+  const reviewPolicy: string =
+    input.reviewPolicy || (input.requiredReview ? 'frontier-disjoint' : 'deterministic-only');
+
+  const review = input.reviewVerdict === null || input.reviewVerdict === undefined
+    ? input.reviewRequested || (reviewPolicy === 'deterministic-only' && input.requiredReview && verification === 'passed')
       ? 'pending'
       : 'not-requested'
     : !input.definitionFresh || !input.reviewFresh || !input.disjoint || !input.distinctActor
       ? 'pending'
-      : mapped[input.reviewVerdict];
+      : mapped[input.reviewVerdict] || 'pending';
+
+  const reviewSatisfied = reviewPolicy === 'deterministic-only'
+    ? verification === 'passed' && review !== 'rejected' && review !== 'blocked'
+    : !input.requiredReview || review === 'approved';
 
   const gatesPass = input.implementation === 'implemented'
     && verification === 'passed'
-    && (!input.requiredReview || review === 'approved')
+    && reviewSatisfied
     && (!input.humanApprovalRequired || input.humanApprovalValid)
     && !input.blockingIssue;
 
@@ -189,6 +199,25 @@ describe('Unit U3 — Derived Runtime State Schema (plan-state/v1) & Transition 
     for (const scenario of readinessCases) {
       const actual = referenceProjection(scenario.input);
       expect(actual, `Failed projection for scenario: ${scenario.name}`).toEqual(scenario.expected);
+
+      // Drift alarm: `referenceProjection` restates the contract independently of the engine, so
+      // the two must agree on every row. This check exists because the oracle had silently lost
+      // the REVISE/ESCALATED verdicts and the `deterministic-only` review policy that
+      // projectionAxes implements.
+      const axes = projectionAxes(scenario.input);
+      expect(
+        { implementation: axes.implementation, verification: axes.verification, review: axes.review, acceptance: axes.acceptance },
+        `projectionAxes drifted from the truth-table oracle on: ${scenario.name}`,
+      ).toEqual({
+        implementation: scenario.input.implementation,
+        verification: scenario.expected.verification,
+        review: scenario.expected.review,
+        acceptance: scenario.expected.acceptance,
+      });
+      expect(
+        dependencyReady(axes, scenario.input.dependency, { blockingIssue: scenario.input.blockingIssue }),
+        `dependencyReady drifted from the truth-table oracle on: ${scenario.name}`,
+      ).toBe(scenario.expected.entryReady);
 
       // Invariants
       if (scenario.expected.acceptance === 'complete') {

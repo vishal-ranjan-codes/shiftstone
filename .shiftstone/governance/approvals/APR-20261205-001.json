@@ -1,0 +1,15 @@
+{
+  "schemaVersion": "protected-action-approval/v1",
+  "approvalId": "APR-20261205-001",
+  "actionClass": "core-governance-override",
+  "scopePaths": [
+    ".shiftstone",
+    "**"
+  ],
+  "gitTreeHash": "workspace-head",
+  "approver": "lead-architect@shiftstone.dev",
+  "approvedAt": "2026-12-05T12:13:14.000Z",
+  "expiresAt": "2026-12-12T12:13:14.000Z",
+  "justification": "User explicitly granted human approval in conversation for initializer-and-orchestration-hardening plan execution.",
+  "status": "active"
+}

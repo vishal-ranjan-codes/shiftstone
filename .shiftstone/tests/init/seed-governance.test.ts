@@ -14,7 +14,7 @@ import { pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
 import { main } from '../../init.js';
-import { LAB_ONLY_SCRIPTS, isLabOnlyScript, writeCommandCodeSettings } from '../../init/seed-governance.js';
+import { LAB_ONLY_SCRIPTS, isLabOnlyScript, seedGovernance, writeCommandCodeSettings } from '../../init/seed-governance.js';
 import { REPO_ROOT, TEMPLATE_ROOT, makeWorkspace } from './workspace-fixture.js';
 
 const readSettings = (root: string) =>
@@ -204,7 +204,10 @@ describe('writeWorkspaceFiles merge semantics (LOCK-B2 / AC-U1-01..04)', () => {
 
     // pnpm.onlyBuiltDependencies added from the manifest declaration
     expect(pkg.pnpm.onlyBuiltDependencies).toEqual(['esbuild', 'workerd']);
-  }, 120_000);
+    // Measured 117 s isolated (this test runs a full init composition against a temp workspace), so
+    // the 120 s ceiling only cleared by luck and timed out under suite contention — same budget as
+    // the other full-composition case below.
+  }, 240_000);
 });
 
 describe('root workspace & TypeScript configs (LOCK-B6 / AC-U3-01..03)', () => {
@@ -242,4 +245,51 @@ describe('root workspace & TypeScript configs (LOCK-B6 / AC-U3-01..03)', () => {
     expect(code2).toBe(0);
     expect(JSON.parse(readFileSync(path.join(withUserConfig, 'tsconfig.json'), 'utf8'))).toEqual(sentinel);
   }, 240_000);
+});
+
+describe('Unit U13 — PRD-Grounded Backlog Initialization (AC-U13-01, TS-U13-01)', () => {
+  it('TS-U13-01 (L1): seedGovernance initializes docs/backlog/MOC.md without copying static seed phase folders', async () => {
+    const root = await makeWorkspace();
+    const packSeedDir = path.join(REPO_ROOT, '.shiftstone', 'packs', 'rr8-supabase-cf');
+    const composition = {
+      archetypes: [
+        {
+          name: 'rr8-supabase-cf',
+          dir: packSeedDir,
+          effectiveAppPath: 'apps/web',
+          manifest: {
+            spec: {
+              defaultAppPath: 'apps/web',
+              folderLayout: 'monorepo',
+              packaging: 'pnpm',
+              workspace: {
+                backlogSeed: './backlog-seed',
+              },
+            },
+            composition: {},
+          },
+        },
+      ],
+      skills: [],
+    };
+
+    const res = await seedGovernance({
+      root,
+      composition,
+      answers: { projectName: 'CleanBacklogApp', packageManager: 'pnpm' },
+      quiet: true,
+    });
+
+    expect(res.backlog.source).toBe('pending-synthesis');
+    const backlogDir = path.join(root, 'docs', 'backlog');
+    const mocPath = path.join(backlogDir, 'MOC.md');
+    expect(existsSync(mocPath)).toBe(true);
+    const mocContent = readFileSync(mocPath, 'utf8');
+    expect(mocContent).toContain('pending-synthesis');
+
+    const phase1SeedDir = path.join(backlogDir, 'Phase 1 - Foundation & Auth Setup');
+    const genericPhase1Dir = path.join(backlogDir, 'Phase 1 - Foundation');
+    expect(existsSync(phase1SeedDir)).toBe(false);
+    expect(existsSync(genericPhase1Dir)).toBe(false);
+  });
 });

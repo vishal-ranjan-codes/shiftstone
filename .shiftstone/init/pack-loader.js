@@ -47,6 +47,11 @@ export function loadPacks(root, names) {
   return names.map((name) => loadPack(root, name));
 }
 
+/** Load all valid packs discovered under .shiftstone/packs/. */
+export function loadAllPacks(root) {
+  return loadPacks(root, listPackNames(root));
+}
+
 /** Read the manifest JSON Schema (.shiftstone/packs/_schema.json). */
 export function loadSchema(root) {
   const schemaPath = path.join(root, '.shiftstone', 'packs', '_schema.json');

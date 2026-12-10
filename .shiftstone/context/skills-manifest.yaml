@@ -2,7 +2,7 @@
 apiVersion: context/v1
 kind: SkillsManifest
 metadata:
-  generated: 2026-10-30T17:12:05.932Z
+  generated: 2026-12-09T22:22:53.401Z
   coreVersion: 2.1.0
   activePacks:
     - rr8-supabase-cf
@@ -458,11 +458,11 @@ spec:
     - name: ss-execute-plan
       pack: core
       tier: manual-load
-      tokenCost: 3352
+      tokenCost: 2061
       depends_on: []
       description: Execute approved implementation plans unit-by-unit with bounded
-        context (<= 4,500 tokens), Red-First TDD, Two-Stage Review, verbose gate
-        diagnostics, and Governor fast-path handoffs.
+        context (<= 4,500 tokens), Two-Speed Continuous Execution, Risk-Scoped
+        TDD, and Blueprint CLI handoffs.
       tags:
         - shiftstone
         - core
@@ -479,7 +479,7 @@ spec:
     - name: ss-init
       pack: core
       tier: manual-load
-      tokenCost: 3130
+      tokenCost: 3413
       depends_on: []
       description: Autonomous product-architecting and workspace initialization engine
         — runs 5-Gate Socratic interview, Gate 4.5 brand naming, mechanical
@@ -490,7 +490,7 @@ spec:
     - name: ss-lesson
       pack: core
       tier: manual-load
-      tokenCost: 1211
+      tokenCost: 1417
       depends_on: []
       description: Rule accumulation & knowledge compounding — convert agent mistakes
         into verified learning records and static rules behind explicit human
@@ -523,7 +523,7 @@ spec:
     - name: ss-new-feature
       pack: core
       tier: manual-load
-      tokenCost: 908
+      tokenCost: 1000
       depends_on: []
       description: Full feature development lifecycle — documentation map check,
         specification planning via /ss-plan in docs/plans/, Red-First TDD
@@ -555,7 +555,7 @@ spec:
     - name: ss-plan
       pack: core
       tier: manual-load
-      tokenCost: 2599
+      tokenCost: 2103
       depends_on: []
       description: Creates, evolves, and structures implementation plans, ICM Stage
         Contracts (CONTEXT.md), and plan-manifest/v1 suites in docs/plans/.
@@ -668,7 +668,7 @@ spec:
       paths:
         - .shiftstone/**
         - frameworks/**
-      tokenCost: 1444
+      tokenCost: 1565
       depends_on: []
       description: Bi-directional engine synchronization — syncs universal harness
         code between the Parent Lab Hub (.shiftstone/) and Child Frameworks
@@ -700,7 +700,7 @@ spec:
     - name: ss-verify
       pack: core
       tier: manual-load
-      tokenCost: 1810
+      tokenCost: 1516
       depends_on: []
       description: Mandatory outer gate — executes the 5-Step Verification Ladder,
         spawns a disjoint Checker subagent, and blocks task completion when

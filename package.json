@@ -4,6 +4,8 @@
   "private": true,
   "description": "ShiftStone — Universal Autonomous AI Development Workspace Framework. Application code lives in apps/ — scaffold the flagship app with node .shiftstone/packs/rr8-supabase-cf/scaffold-script.js --root=. --yes (or run node .shiftstone/init.js for full governance composition); harness code lives in .shiftstone/.",
   "scripts": {
+    "prepare": "node .shiftstone/scripts/ensure-apps.js",
+    "setup": "node .shiftstone/scripts/ensure-apps.js && pnpm install",
     "dev": "pnpm -C apps/web dev",
     "build": "pnpm -C apps/web build",
     "start": "pnpm -C apps/web start",
@@ -14,6 +16,6 @@
     "typecheck:engine": "pnpm -C .shiftstone typecheck",
     "lint:engine": "pnpm -C .shiftstone lint",
     "parity:engine": "node .shiftstone/scripts/check-md-duplication.js --strict && node .shiftstone/scripts/link-ide-folders.js --check && node .shiftstone/scripts/validate-manifest-budgets.js --strict && node .shiftstone/scripts/validate-loop-specs.js --strict && node .shiftstone/scripts/validate-okf-frontmatter.js --strict && node .shiftstone/scripts/check-link-integrity.js --strict && node .shiftstone/governance/index.js --check && node .shiftstone/governance/bible/index.js --check && node .shiftstone/scripts/compile-changelog.js --check && node .shiftstone/scripts/check-backlog-signoff.js --strict && node .shiftstone/scripts/check-harness-ownership.js --strict && node .shiftstone/scripts/check-rule-budget.js --ci",
-    "postinstall": "node .shiftstone/scripts/setup-ide-junctions.js && node .shiftstone/scripts/link-ide-folders.js"
+    "postinstall": "node .shiftstone/scripts/ensure-apps.js && node .shiftstone/scripts/setup-ide-junctions.js && node .shiftstone/scripts/link-ide-folders.js"
   }
 }

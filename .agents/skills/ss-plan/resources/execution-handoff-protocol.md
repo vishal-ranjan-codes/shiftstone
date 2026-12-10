@@ -43,6 +43,7 @@ Reconcile & Begin → Implement & Verify Checks → Checkpoint / Close → State
      node .shiftstone/scripts/plan.js close docs/plans/<suite-name> --phase P1 --facts <path-to-facts.json>
      ```
    - **Strict Gate Rule**: `close` enforces that `acceptance === 'complete'`. If any required check is failed, skipped, stale, or if an independent review is missing/rejected, `close` **fails with exit code 2** and leaves acceptance open.
+   - **Role-Aware Distribution Gate**: Before sealing the final phase in an `engineering-hub` workspace (when root `package.json` defines `migrate:framework` / `verify:migration` and the diff touched `.shiftstone/**`, `.agents/skills/ss-*`, `bin/**`, `packs/**`, or starter root configs), run `npm run migrate:framework` (plus `--smoke` on `init*` or starter template edits) before `plan.js close`.
    - The maker agent cannot forge a passing review or supply its own reviewer identity.
 
 ---

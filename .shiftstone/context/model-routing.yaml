@@ -21,10 +21,14 @@ tiers:
 task_classes:
   design: frontier
   implementation: frontier
+  root_cause_diagnosis: frontier
+  triage_override: frontier
   test_generation: fast
   review: fast
   monitoring: fast
   documentation: fast
+  handoff_summary: fast
+  garbage_collection: fast
 
 defaults:
   task_class: implementation

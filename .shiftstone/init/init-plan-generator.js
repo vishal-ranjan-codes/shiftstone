@@ -490,7 +490,31 @@ export function generateInitializationPlan(root = process.cwd(), context = {}, t
 
   for (const { filename, template } of phaseFiles) {
     const filePath = path.join(planDir, filename);
-    const content = renderTemplate(template);
+    let content = renderTemplate(template);
+
+    if (filename === 'phase-2-app-scaffolding-and-theming.md') {
+      content = content.replace(
+        /- \*\*Mechanics:\*\* Writes timestamped migration SQL with tables, indexes, and RLS policies; generates TypeScript types\./,
+        `- **Mechanics:** Dispatches the AI Schema Architect (\`ss-new-migration\`) grounded in \`CONTEXT.md\` entities and PRD invariants rather than generating \`name TEXT\` / \`metadata JSONB\` boilerplate, then runs \`validateMigrationSql\` and generates TypeScript types.\n- **PRD Business Invariants:**\n{{BUSINESS_INVARIANTS}}`.replace(
+          '{{BUSINESS_INVARIANTS}}',
+          variables['{{BUSINESS_INVARIANTS}}']
+        )
+      );
+      if (!content.includes('ss-new-migration')) {
+        content += `\n\n### AI Schema Architect Contract\n- Dispatch \`ss-new-migration\` (Schema Architect) with \`CONTEXT.md\` entities and invariants, then validate via \`validateMigrationSql\`.\n`;
+      }
+    }
+
+    if (filename === 'phase-4-actionable-task-backlog.md') {
+      content = content.replace(
+        /- \*\*Mechanics:\*\* Generates bounded task cards with User Story statements, PRD links, checklists, and test verification gates \(\$\\le 12\$ tasks\)\./,
+        `- **Mechanics:** Delegates directly to \`/ss-backlog\` (\`ss-backlog\`) to replace \`pending-synthesis\` in \`docs/backlog/MOC.md\` with PRD-traced user story task cards (capacity ceiling <= 12 tasks per sub-phase) and rejects any stale static seed files.`
+      );
+      if (!content.includes('ss-backlog')) {
+        content += `\n\n### PRD-Grounded Backlog Synthesis\n- Invoke \`ss-backlog\` to replace \`pending-synthesis\` in \`MOC.md\` with <= 12 tasks per sub-phase and reject stale static seed files.\n`;
+      }
+    }
+
     writeFileSync(filePath, content, 'utf8');
     emittedFiles.push(filePath);
   }
@@ -500,6 +524,188 @@ export function generateInitializationPlan(root = process.cwd(), context = {}, t
     planDir,
     projectName,
     filesCount: emittedFiles.length,
+    files: emittedFiles,
+    manifest,
+  };
+}
+
+/**
+ * Generates a ready-to-execute Day-1 Product Implementation Plan suite
+ * under `docs/plans/phase-1-<product-slug>/` (REQ-14, AC-U14-01).
+ *
+ * @param {string} root - Workspace root path.
+ * @param {Record<string, any>} context - Session / discovery context.
+ * @returns {{ success: boolean, suiteRelPath: string, productSlug: string, planDir: string, files: string[] }}
+ */
+export function generateDayOneProductPlan(root = process.cwd(), context = {}) {
+  const c = context.context_data || context;
+  const projectName = c.projectName || 'ShiftStone App';
+  const productThesis = c.productThesis || 'Deliver Phase 1 product foundation and core user journey.';
+  const appPath = c.appPath || 'apps/web';
+  const productSlug =
+    String(projectName)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'app';
+
+  const suiteId = `phase-1-${productSlug}`;
+  const suiteRelPath = `docs/plans/${suiteId}`;
+  const planDir = path.join(root, 'docs', 'plans', suiteId);
+  mkdirSync(planDir, { recursive: true });
+
+  const now = new Date().toISOString();
+  const emittedFiles = [];
+
+  const contextMd = `---
+type: context
+title: Phase 1 Product Plan Context — ${projectName}
+timestamp: ${now}
+---
+
+# Stage Contract Brief: ${projectName} (Day-1 Phase 1)
+
+- **Product Thesis:** ${productThesis}
+- **Application Path:** \`${appPath}\`
+- **Source Backlog:** \`docs/backlog/MOC.md\`
+- **Source PRD:** \`docs/bible/PRD/phase-1-foundation-prd.md\`
+`;
+  const contextPath = path.join(planDir, 'CONTEXT.md');
+  writeFileSync(contextPath, contextMd, 'utf8');
+  emittedFiles.push(contextPath);
+
+  const indexMd = `---
+type: index
+title: ${projectName} Phase 1 Implementation Plan
+timestamp: ${now}
+---
+
+# ${projectName} — Day-1 Phase 1 Plan Index
+
+1. [Phase 1: Core Foundation & First User Journey](./phase-1-foundation.md)
+`;
+  const indexPath = path.join(planDir, 'index.md');
+  writeFileSync(indexPath, indexMd, 'utf8');
+  emittedFiles.push(indexPath);
+
+  const readmeMd = `---
+type: plan-readme
+title: ${projectName} Phase 1 Plan
+status: planned
+timestamp: ${now}
+---
+
+# ${projectName} — Phase 1 Implementation Plan
+
+Execute this plan immediately with \`/ss-execute-plan ${suiteRelPath}\`.
+
+<!-- plan-status:start -->
+| Phase | Status | Contract |
+|---|---|---|
+| P1 | planned | [phase-1-foundation.md](./phase-1-foundation.md) |
+<!-- plan-status:end -->
+`;
+  const readmePath = path.join(planDir, 'README.md');
+  writeFileSync(readmePath, readmeMd, 'utf8');
+  emittedFiles.push(readmePath);
+
+  const phase1Md = `---
+type: plan
+title: Phase 1 — Core Foundation & First User Journey
+status: planned
+timestamp: ${now}
+version: 1.0.0
+owner: core
+tags: [phase-1, day-1, foundation]
+---
+
+# Phase 1: Core Foundation & First User Journey
+
+**Status:** \`planned\`  
+**Plan Units:** \`U1\`  
+**Acceptance Criteria:** \`AC-U1-01\`
+
+---
+
+## 1. Objective & Scope
+
+Implements the Phase 1 backlog foundation for **${projectName}** inside \`${appPath}\` with Red-First TDD and typecheck verification.
+
+---
+
+## 2. Inputs & Context Dependencies
+
+| Input Path | Role |
+|---|---|
+| \`docs/plans/${suiteId}/CONTEXT.md\` | Product thesis and app path contract |
+| \`docs/backlog/MOC.md\` | Synthesized Phase 1 user stories |
+
+---
+
+## 3. Plan Units
+
+### Unit \`U1\` — Phase 1 Foundation & Vertical Slice
+- **Layer:** app
+- **Target Files:**
+  - \`${appPath}/package.json\`
+- **Mechanics:** Implement the first vertical slice from \`docs/backlog/\` with tests and typechecks.
+- **Acceptance Criteria:** \`AC-U1-01\`: Typecheck and tests pass for \`${appPath}\`.
+
+---
+
+## 4. Verification & Outputs
+
+- **Verification Command:** \`pnpm -C ${appPath} typecheck\`
+`;
+  const phase1Path = path.join(planDir, 'phase-1-foundation.md');
+  writeFileSync(phase1Path, phase1Md, 'utf8');
+  emittedFiles.push(phase1Path);
+
+  const manifest = {
+    schema: 'plan-manifest/v1',
+    suiteId,
+    definitionRevision: 1,
+    phases: [
+      {
+        phaseId: 'P1',
+        contract: `${suiteRelPath}/phase-1-foundation.md`,
+        unitIds: ['U1'],
+        dependsOn: [],
+        sourcePaths: [appPath],
+        checks: [
+          {
+            id: 'p1-foundation-typecheck',
+            acceptanceIds: ['AC-U1-01'],
+            level: 2,
+            kind: 'automated',
+            required: true,
+            regressionFor: [],
+            sourcePaths: [appPath],
+            environmentKeys: ['node-version'],
+            runner: {
+              executable: 'pnpm',
+              args: ['-C', appPath, 'typecheck'],
+              cwd: '.',
+            },
+          },
+        ],
+        requiredReview: false,
+        humanApprovalRequired: false,
+        recovery: {
+          retry: `Review ${appPath} typecheck errors and Phase 1 backlog cards.`,
+          rollback: `git checkout ${appPath}`,
+        },
+      },
+    ],
+  };
+  const manifestPath = path.join(planDir, 'plan-manifest.json');
+  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+  emittedFiles.push(manifestPath);
+
+  return {
+    success: true,
+    suiteRelPath,
+    productSlug,
+    planDir,
     files: emittedFiles,
     manifest,
   };

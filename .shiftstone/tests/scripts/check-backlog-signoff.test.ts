@@ -78,6 +78,8 @@ describe('6.4 — backlog sign-off gate', () => {
   it('the live workspace backlog passes the strict gate (parity/CI)', () => {
     const result = checkBacklogSignoff(REPO_ROOT);
     expect(result.problems).toEqual([]);
-    expect(result.grandfathered.length).toBeGreaterThan(0); // Phase 1 legacy is exempt
+    // No "grandfathered must be non-empty" here: a Day-0 starter workspace ships without
+    // backlog tasks, and the exemption matcher itself is proven by the synthetic Phase 9
+    // fixture above (`grandfathered` === ['docs/backlog/Phase 9 - Test/9.2-legacy.md']).
   });
 });

@@ -13,6 +13,18 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDashboard } from '../observability/cac-aggregator.ts';
 
-const defaultRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const root = process.argv[2] ? path.resolve(process.argv[2]) : defaultRoot;
-console.log(await buildDashboard(root));
+export { buildDashboard };
+
+export async function runStatusDashboard(rootArg) {
+  const defaultRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+  const root = rootArg ? path.resolve(rootArg) : defaultRoot;
+  return buildDashboard(root);
+}
+
+const isMain =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isMain) {
+  console.log(await runStatusDashboard(process.argv[2]));
+}

@@ -142,13 +142,37 @@ describe('Unit U4 — Schema Compiler & Safe Repo Path Resolver Engine (REQ-04)'
 
   describe('AC-U4-05: discoverSuites & walk', () => {
     it('discovers plan suites in docs/plans', () => {
-      const suites = discoverSuites(REPO_ROOT, 'docs/plans');
-      expect(Array.isArray(suites)).toBe(true);
-      expect(suites.length).toBeGreaterThan(0);
-      // docs/plans/workspace-planning-lifecycle-upgrade has contracts and was marked in docs/plans
-      expect(
-        suites.some((s) => s.includes('workspace-planning-lifecycle-upgrade'))
-      ).toBe(true);
+      // Synthetic workspace: discovery is engine behaviour, and a Day-0 starter repo ships
+      // docs/plans with no suites, so the live tree cannot be the fixture here.
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shiftstone-discover-'));
+      try {
+        fs.mkdirSync(path.join(root, 'docs', 'plans', 'manifest-suite'), { recursive: true });
+        fs.writeFileSync(
+          path.join(root, 'docs', 'plans', 'manifest-suite', 'plan-manifest.json'),
+          JSON.stringify({ schema: 'plan-manifest/v1', suiteId: 'manifest-suite', phases: [] }),
+        );
+        fs.mkdirSync(path.join(root, 'docs', 'plans', 'tier1-suite'), { recursive: true });
+        fs.writeFileSync(path.join(root, 'docs', 'plans', 'tier1-suite', 'CONTEXT.md'), '# contract\n');
+        fs.mkdirSync(path.join(root, 'docs', 'plans', 'units-suite', 'plan-units'), { recursive: true });
+        fs.writeFileSync(
+          path.join(root, 'docs', 'plans', 'units-suite', 'plan-units', 'U1.json'),
+          JSON.stringify({ schemaVersion: 'plan-unit/v1', unitId: 'U1' }),
+        );
+        fs.mkdirSync(path.join(root, 'docs', 'plans', 'noise'), { recursive: true });
+        fs.writeFileSync(path.join(root, 'docs', 'plans', 'noise', 'README.md'), '# not a suite\n');
+
+        const suites = discoverSuites(root, 'docs/plans').sort();
+        expect(suites).toEqual([
+          'docs/plans/manifest-suite',
+          'docs/plans/tier1-suite',
+          'docs/plans/units-suite',
+        ]);
+
+        // The live workspace stays discoverable (empty is legal for a starter template).
+        expect(Array.isArray(discoverSuites(REPO_ROOT, 'docs/plans'))).toBe(true);
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
     });
 
     it('walk rejects traversal into excluded directories', () => {

@@ -19,7 +19,10 @@ import { matchGlob } from '../context/skills-loader.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CODEOWNERS_CANDIDATES = ['CODEOWNERS', '.github/CODEOWNERS', 'docs/CODEOWNERS'];
-const GOVERNANCE_RULE = '.shiftstone/static-rules/governance.md';
+const GOVERNANCE_RULES = [
+  '.shiftstone/path-scoped-rules/governance.md',
+  '.shiftstone/static-rules/governance.md',
+];
 
 /** Harness paths that MUST have an owner (B11: prompts, rules, workflows, evals, skills). */
 export const HARNESS_PATHS = [
@@ -76,8 +79,8 @@ export function checkOwnership(root = ROOT) {
     else if (owner.owners.length > 0) covered += 1;
   }
 
-  if (!existsSync(path.join(root, GOVERNANCE_RULE))) {
-    problems.push(`governance rule missing: ${GOVERNANCE_RULE} (PR checklist the ownership rule points at)`);
+  if (!GOVERNANCE_RULES.some((rulePath) => existsSync(path.join(root, rulePath)))) {
+    problems.push(`governance rule missing: ${GOVERNANCE_RULES[0]} (PR checklist the ownership rule points at)`);
   }
   return { problems, file: relFile, covered };
 }

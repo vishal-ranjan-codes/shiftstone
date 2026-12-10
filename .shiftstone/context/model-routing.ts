@@ -15,6 +15,7 @@ export const MODEL_ROUTING_PATH = path.join(HERE, 'model-routing.yaml');
 
 export const MODEL_TIERS = ['frontier', 'fast'] as const;
 export type ModelTier = (typeof MODEL_TIERS)[number];
+export type SubagentModel = 'inherit' | 'flash';
 
 export interface ModelRouting {
   tiers: Record<string, { label?: string; rationale?: string }>;
@@ -81,6 +82,83 @@ export function resolveModelTier(
   return {
     tier: routing.defaults.tier,
     task_class: opts.task_class ?? routing.defaults.task_class,
+    source: 'default',
+  };
+}
+
+/** Map a model tier to the runtime subagent Model identifier. */
+export function tierToSubagentModel(tier: ModelTier): SubagentModel {
+  return tier === 'fast' ? 'flash' : 'inherit';
+}
+
+export interface SubagentModelResolution {
+  model: string;
+  tier: ModelTier;
+  task_class: string;
+  source: 'explicit_override' | 'phase_model_tier' | 'loop_override' | 'task_class' | 'risk_tier' | 'default';
+}
+
+/** Resolve subagent Model honoring explicit overrides, phase modelTier, task_class, and riskTier. */
+export function resolveSubagentModel(
+  routing: ModelRouting,
+  opts: {
+    explicitModel?: string;
+    modelTier?: string;
+    task_class?: string;
+    loop?: string;
+    riskTier?: string;
+  },
+): SubagentModelResolution {
+  if (opts.explicitModel && opts.explicitModel.trim()) {
+    const m = opts.explicitModel.trim();
+    const tier: ModelTier = m === 'flash' || m === 'flash_lite' ? 'fast' : 'frontier';
+    return {
+      model: m,
+      tier,
+      task_class: opts.task_class ?? routing.defaults.task_class,
+      source: 'explicit_override',
+    };
+  }
+
+  if (opts.modelTier && MODEL_TIERS.includes(opts.modelTier as ModelTier)) {
+    const tier = opts.modelTier as ModelTier;
+    return {
+      model: tierToSubagentModel(tier),
+      tier,
+      task_class: opts.task_class ?? routing.defaults.task_class,
+      source: 'phase_model_tier',
+    };
+  }
+
+  if (opts.task_class || opts.loop) {
+    const resolved = resolveModelTier(routing, {
+      task_class: opts.task_class,
+      loop: opts.loop,
+    });
+    if (resolved.source !== 'default') {
+      return {
+        model: tierToSubagentModel(resolved.tier),
+        tier: resolved.tier,
+        task_class: resolved.task_class,
+        source: resolved.source,
+      };
+    }
+  }
+
+  if (opts.riskTier === 'low') {
+    return {
+      model: 'flash',
+      tier: 'fast',
+      task_class: opts.task_class ?? 'documentation',
+      source: 'risk_tier',
+    };
+  }
+
+  const fallback = resolveModelTier(routing, { task_class: opts.task_class });
+  return {
+    model: tierToSubagentModel(fallback.tier),
+    tier: fallback.tier,
+    task_class: fallback.task_class,
     source: 'default',
   };
 }

@@ -9,7 +9,10 @@
       "unitIds": ["U1", "U2"],
       "dependsOn": [],
       "sourcePaths": [
-        ".shiftstone/scripts/feature-a"
+        ".shiftstone/scripts/feature-a/index.js"
+      ],
+      "newSourcePaths": [
+        ".shiftstone/scripts/feature-a/new-helper.js"
       ],
       "checks": [
         {

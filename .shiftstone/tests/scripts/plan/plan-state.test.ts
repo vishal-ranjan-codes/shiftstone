@@ -1,8 +1,12 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { deriveState, projectionAxes, dependencyReady, renderStatusTable } from '../../../scripts/lib/plan-state.js';
+import { deriveState, projectionAxes, dependencyReady, renderStatusTable, projectPhase } from '../../../scripts/lib/plan-state.js';
+import { snapshot, sha256, digest, definitionHash } from '../../../scripts/lib/plan-source.js';
+import { beginPhase, closePhase } from '../../../scripts/lib/plan-execution.js';
 import { validateSchema } from '../../../scripts/lib/plan-schema.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -204,5 +208,388 @@ describe('Unit U7 — Deterministic State Projector (plan-state.js) (REQ-07)', (
     expect(axes.verification).toBe('failed');
     expect(axes.review).toBe('rejected');
     expect(axes.implementation).toBe('in-progress');
+  });
+});
+
+function writeTempFile(root: string, rel: string, content: string) {
+  const full = path.join(root, rel);
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  fs.writeFileSync(full, content, 'utf8');
+}
+
+function makeSuiteFixture(root: string, options: { withGit?: boolean } = {}) {
+  const suite = 'docs/plans/sample';
+  writeTempFile(root, 'src/a.ts', 'export const a = 1;\n');
+  writeTempFile(
+    root,
+    `${suite}/README.md`,
+    '---\ntype: plan\ntitle: Sample\n---\n<!-- plan-status:start -->\n<!-- plan-status:end -->\n'
+  );
+  writeTempFile(root, `${suite}/phase-1.md`, '---\ntype: plan\ntitle: Phase 1\n---\n# Phase 1\n');
+  writeTempFile(root, `${suite}/phase-2.md`, '---\ntype: plan\ntitle: Phase 2\n---\n# Phase 2\n');
+  writeTempFile(root, `${suite}/phase-3.md`, '---\ntype: plan\ntitle: Phase 3\n---\n# Phase 3\n');
+
+  const manifest = {
+    schema: 'plan-manifest/v1',
+    suiteId: 'sample',
+    definitionRevision: 1,
+    phases: [
+      {
+        phaseId: 'P1',
+        contract: `${suite}/phase-1.md`,
+        unitIds: ['U1'],
+        dependsOn: [],
+        sourcePaths: ['src'],
+        checks: [
+          {
+            id: 'chk-p1',
+            kind: 'manual',
+            required: true,
+            level: 1,
+            acceptanceIds: ['AC-U1-01'],
+            regressionFor: [],
+            sourcePaths: ['src'],
+            environmentKeys: [],
+            procedure: 'Verify P1',
+          },
+        ],
+        requiredReview: true,
+        humanApprovalRequired: false,
+        recovery: { retry: 'Re-run check', rollback: 'Revert src' },
+      },
+      {
+        phaseId: 'P2',
+        contract: `${suite}/phase-2.md`,
+        unitIds: ['U2'],
+        dependsOn: [{ phaseId: 'P1', requires: 'complete', reason: 'After P1' }],
+        sourcePaths: ['src'],
+        checks: [
+          {
+            id: 'chk-p2',
+            kind: 'manual',
+            required: true,
+            level: 1,
+            acceptanceIds: ['AC-U2-01'],
+            regressionFor: [],
+            sourcePaths: ['src'],
+            environmentKeys: [],
+            procedure: 'Verify P2',
+          },
+        ],
+        requiredReview: false,
+        humanApprovalRequired: false,
+        recovery: { retry: 'Re-run check', rollback: 'Revert src' },
+      },
+      {
+        phaseId: 'P3',
+        contract: `${suite}/phase-3.md`,
+        unitIds: ['U3'],
+        dependsOn: [{ phaseId: 'P2', requires: 'complete', reason: 'After P2' }],
+        sourcePaths: ['src'],
+        checks: [
+          {
+            id: 'chk-p3',
+            kind: 'manual',
+            required: true,
+            level: 1,
+            acceptanceIds: ['AC-U3-01'],
+            regressionFor: [],
+            sourcePaths: ['src'],
+            environmentKeys: [],
+            procedure: 'Verify P3',
+          },
+        ],
+        requiredReview: false,
+        humanApprovalRequired: false,
+        recovery: { retry: 'Re-run check', rollback: 'Revert src' },
+      },
+    ],
+  };
+
+  writeTempFile(root, `${suite}/plan-manifest.json`, JSON.stringify(manifest, null, 2));
+  const plan = { suite, manifest, units: [] };
+
+  if (options.withGit) {
+    execFileSync('git', ['init'], { cwd: root, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: root, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: root, stdio: 'ignore' });
+    execFileSync('git', ['add', '.'], { cwd: root, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'initial commit'], { cwd: root, stdio: 'ignore' });
+  }
+
+  return { suite, manifest, plan };
+}
+
+describe('Phase 1 Hardening — Attribution, Git Scope & Doc Exemption', () => {
+  it('TS-U1-01 (L1) & TS-U1-02 (L1): downstream closed phase attribution preserves P1 complete, while unattributed edits mark P1 open', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shiftstone-u1-'));
+    try {
+      const { suite, manifest, plan } = makeSuiteFixture(root);
+      const p1 = manifest.phases[0];
+      const p2 = manifest.phases[1];
+
+      // P1 entry & exit snapshots
+      const p1Entry = snapshot(root, ['src'], []);
+      writeTempFile(root, 'src/a.ts', 'export const a = 2;\n');
+      const p1Exit = snapshot(root, ['src'], [], {}, { previousFiles: p1Entry.files });
+
+      const evPath = `${suite}/output/chk-p1.txt`;
+      writeTempFile(root, evPath, 'ok\n');
+      const evRef = { path: evPath, sha256: sha256(fs.readFileSync(path.join(root, evPath))) };
+
+      const p1DefSha = definitionHash(root, suite, p1, [], []);
+      const reviewPath = `${suite}/output/review-p1.json`;
+      const reviewReport = {
+        schemaVersion: 'checker-report/v1',
+        reportId: 'RPT-20261205-001',
+        timestamp: '2026-12-05T10:00:00.000Z',
+        targetId: 'P1',
+        makerAgentId: 'maker',
+        reviewerAgentId: 'checker',
+        contextIsolation: 'disjoint',
+        executionMode: 'full',
+        autofixPolicy: 'report-only',
+        lensesApplied: ['core-lens'],
+        dimensions: {
+          task_success: { raw: 2, weight: 0.2, weighted: 0.4, rationale: 'Passes checks' },
+          tool_use_quality: { raw: 2, weight: 0.2, weighted: 0.4, rationale: 'Passes checks' },
+          trajectory_compliance: { raw: 2, weight: 0.2, weighted: 0.4, rationale: 'Passes checks' },
+          hallucination: { raw: 2, weight: 0.2, weighted: 0.4, rationale: 'Passes checks' },
+          response_quality: { raw: 2, weight: 0.2, weighted: 0.4, rationale: 'Passes checks' },
+        },
+        scoring: {
+          weightedRawScore: 2.0,
+          maxRawScore: 2.0,
+          normalizedScore: 100,
+          thresholdScore: 80,
+          gateAPassed: true,
+          gateBPassed: true,
+        },
+        findings: [],
+        status: 'APPROVED',
+      };
+      writeTempFile(root, reviewPath, JSON.stringify(reviewReport, null, 2));
+      const reviewRef = { path: reviewPath, sha256: sha256(fs.readFileSync(path.join(root, reviewPath))) };
+
+      const p1Handoff = {
+        schema: 'plan-handoff/v1',
+        suiteId: 'sample',
+        phaseId: 'P1',
+        attempt: 1,
+        previousRef: null,
+        definitionSha256: p1DefSha,
+        recordedAt: '2026-12-05T10:00:00.000Z',
+        actor: { id: 'maker', role: 'maker' },
+        event: 'close',
+        implementation: 'implemented',
+        terminalState: 'success',
+        summary: 'P1 done',
+        changes: [{ path: 'src/a.ts', unitIds: ['U1'], reason: 'Updated a' }],
+        deviations: [],
+        materialContext: [],
+        issues: [],
+        entrySnapshot: p1Entry,
+        exitSnapshot: p1Exit,
+        checks: [
+          {
+            checkId: 'chk-p1',
+            result: 'passed',
+            observedAt: '2026-12-05T10:00:00.000Z',
+            sourceDigest: p1Exit.scopeDigest,
+            environmentDigest: p1Exit.environmentDigest,
+            exitCode: null,
+            evidenceRefs: [evRef],
+            reason: 'Passed',
+          },
+        ],
+        reviewRefs: [reviewRef],
+        approvalRefs: [],
+        reviewRequest: null,
+        next: { phaseId: 'P2', entryConditions: [], firstAction: 'Run P2' },
+        preservation: [],
+      };
+
+      // Now P2 modifies src/a.ts and adds src/b.ts and closes
+      const p2Entry = snapshot(root, ['src'], []);
+      writeTempFile(root, 'src/a.ts', 'export const a = 3;\n');
+      writeTempFile(root, 'src/b.ts', 'export const b = 1;\n');
+      const p2Exit = snapshot(root, ['src'], [], {}, { previousFiles: p2Entry.files });
+      const p2DefSha = definitionHash(root, suite, p2, [], []);
+
+      const p2Handoff = {
+        schema: 'plan-handoff/v1',
+        suiteId: 'sample',
+        phaseId: 'P2',
+        attempt: 1,
+        previousRef: null,
+        definitionSha256: p2DefSha,
+        recordedAt: '2026-12-05T10:05:00.000Z',
+        actor: { id: 'maker', role: 'maker' },
+        event: 'close',
+        implementation: 'implemented',
+        terminalState: 'success',
+        summary: 'P2 done',
+        changes: [
+          { path: 'src/a.ts', unitIds: ['U2'], reason: 'Updated a for P2' },
+          { path: 'src/b.ts', unitIds: ['U2'], reason: 'Added b for P2' },
+        ],
+        deviations: [],
+        materialContext: [],
+        issues: [],
+        entrySnapshot: p2Entry,
+        exitSnapshot: p2Exit,
+        checks: [
+          {
+            checkId: 'chk-p2',
+            result: 'passed',
+            observedAt: '2026-12-05T10:05:00.000Z',
+            sourceDigest: p2Exit.scopeDigest,
+            environmentDigest: p2Exit.environmentDigest,
+            exitCode: null,
+            evidenceRefs: [evRef],
+            reason: 'Passed',
+          },
+        ],
+        reviewRefs: [],
+        approvalRefs: [],
+        reviewRequest: null,
+        next: { phaseId: 'P3', entryConditions: [], firstAction: 'Run P3' },
+        preservation: [],
+      };
+
+      const suiteHandoffs = new Map([
+        ['P1', p1Handoff],
+        ['P2', p2Handoff],
+      ]);
+
+      // TS-U1-01: P1 remains complete with DOWNSTREAM_SUPERSEDED and P3 dependencyReady passes
+      const p1Proj = projectPhase(root, plan, p1, p1Handoff, { policyPaths: [], suiteHandoffs });
+      expect(p1Proj.diagnostics.filter((d) => d.code !== 'DOWNSTREAM_SUPERSEDED')).toEqual([]);
+      expect(p1Proj.verification).toBe('passed');
+      expect(p1Proj.review).toBe('approved');
+      expect(p1Proj.acceptance).toBe('complete');
+      expect(p1Proj.diagnostics.some((d) => d.code === 'DOWNSTREAM_SUPERSEDED')).toBe(true);
+      expect(p1Proj.diagnostics.some((d) => d.code === 'STALE_PHASE_SOURCE')).toBe(false);
+
+      const p2Proj = projectPhase(root, plan, p2, p2Handoff, { policyPaths: [], suiteHandoffs });
+      expect(dependencyReady(p2Proj, manifest.phases[2].dependsOn[0])).toBe(true);
+
+      // TS-U1-02: Unattributed external edit outside P2 causes STALE_PHASE_SOURCE and open acceptance
+      writeTempFile(root, 'src/unattributed.ts', 'export const rogue = true;\n');
+      const p1Rogue = projectPhase(root, plan, p1, p1Handoff, { policyPaths: [], suiteHandoffs });
+      expect(p1Rogue.acceptance).toBe('open');
+      expect(p1Rogue.diagnostics.some((d) => d.code === 'STALE_PHASE_SOURCE')).toBe(true);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('TS-U2-01 (L2): external git commit while P1 is open does not trigger UNDECLARED_CHANGE on close', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shiftstone-u2-git-'));
+    try {
+      const { suite, manifest } = makeSuiteFixture(root, { withGit: true });
+      manifest.phases[0].requiredReview = false;
+      writeTempFile(root, `${suite}/plan-manifest.json`, JSON.stringify(manifest, null, 2));
+      execFileSync('git', ['add', '.'], { cwd: root, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'disable review for P1'], { cwd: root, stdio: 'ignore' });
+
+      const beginRes = beginPhase(root, suite, 'P1');
+      expect(beginRes.diagnostics).toBeUndefined();
+      expect(beginRes.error).toBeUndefined();
+      expect(beginRes.exitCode).toBe(0);
+
+      // External commit touches a file inside P1's shared directory src/
+      writeTempFile(root, 'src/external.ts', 'export const ext = 1;\n');
+      execFileSync('git', ['add', 'src/external.ts'], { cwd: root, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'external bystander commit'], { cwd: root, stdio: 'ignore' });
+
+      const evPath = `${suite}/output/chk-p1.txt`;
+      writeTempFile(root, evPath, 'ok\n');
+      const evRef = { path: evPath, sha256: sha256(fs.readFileSync(path.join(root, evPath))) };
+      const currentSnap = snapshot(root, ['src'], []);
+
+      const closeRes = closePhase(root, suite, 'P1', {
+        summary: 'Close P1 cleanly despite external commit',
+        changes: [],
+        checks: [
+          {
+            checkId: 'chk-p1',
+            result: 'passed',
+            observedAt: '2026-12-05T10:10:00.000Z',
+            sourceDigest: currentSnap.scopeDigest,
+            environmentDigest: currentSnap.environmentDigest,
+            exitCode: null,
+            evidenceRefs: [evRef],
+            reason: 'Passed',
+          },
+        ],
+      });
+
+      expect(closeRes.exitCode).toBe(0);
+      expect(closeRes.success).toBe(true);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('TS-U2-02 (L1): exempts plan and Bible doc paths in handoff.changes from CHANGE_SCOPE', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shiftstone-u2-doc-'));
+    try {
+      const { suite, manifest, plan } = makeSuiteFixture(root);
+      const p1 = manifest.phases[0];
+      p1.requiredReview = false;
+
+      writeTempFile(root, 'docs/bible/log.md', '# Bible Log\n');
+      const snap = snapshot(root, ['src'], []);
+      const evPath = `${suite}/output/chk-p1.txt`;
+      writeTempFile(root, evPath, 'ok\n');
+      const evRef = { path: evPath, sha256: sha256(fs.readFileSync(path.join(root, evPath))) };
+
+      const handoff = {
+        schema: 'plan-handoff/v1',
+        suiteId: 'sample',
+        phaseId: 'P1',
+        attempt: 1,
+        previousRef: null,
+        definitionSha256: definitionHash(root, suite, p1, [], []),
+        recordedAt: '2026-12-05T10:00:00.000Z',
+        actor: { id: 'maker', role: 'maker' },
+        event: 'close',
+        implementation: 'implemented',
+        terminalState: 'success',
+        summary: 'P1 with doc updates',
+        changes: [
+          { path: 'docs/plans/sample/phase-1.md', unitIds: ['U1'], reason: 'Update phase doc' },
+          { path: 'docs/bible/log.md', unitIds: ['U1'], reason: 'Update Bible log' },
+        ],
+        deviations: [],
+        materialContext: [],
+        issues: [],
+        entrySnapshot: snap,
+        exitSnapshot: snap,
+        checks: [
+          {
+            checkId: 'chk-p1',
+            result: 'passed',
+            observedAt: '2026-12-05T10:00:00.000Z',
+            sourceDigest: snap.scopeDigest,
+            environmentDigest: snap.environmentDigest,
+            exitCode: null,
+            evidenceRefs: [evRef],
+            reason: 'Passed',
+          },
+        ],
+        reviewRefs: [],
+        approvalRefs: [],
+        reviewRequest: null,
+        next: { phaseId: 'P2', entryConditions: [], firstAction: 'Run P2' },
+        preservation: [],
+      };
+
+      const projected = projectPhase(root, plan, p1, handoff, { policyPaths: [] });
+      expect(projected.diagnostics.some((d) => d.code === 'CHANGE_SCOPE')).toBe(false);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

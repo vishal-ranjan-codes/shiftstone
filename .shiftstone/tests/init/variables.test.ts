@@ -13,6 +13,7 @@ import {
   buildVariables,
   coreVariables,
   resolvePlaceholders,
+  scanRemainingTokens,
   substituteInTree,
   validateVariables,
 } from '../../init/variables.js';
@@ -121,5 +122,38 @@ describe('substitution walker', () => {
     expect(read('docs/b.md')).toBe('unknown={{SOMETHING_ELSE}}\n');
     expect(read('apps/web/skip.md')).toBe('{{PROJECT_NAME}}\n');
     expect(read('packs/p/skills/s/SKILL.md')).toBe('{{PROJECT_NAME}}\n');
+  });
+
+  it('TS-U8-01: substitutes {{APP_PATH}} in root package.json and scanRemainingTokens returns zero violations', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'ts-u8-01-'));
+    writeFileSync(
+      path.join(root, 'package.json'),
+      JSON.stringify({ name: '{{PROJECT_NAME_LOWER}}', scripts: { dev: 'pnpm -C {{APP_PATH}} dev' } }, null, 2),
+      'utf8',
+    );
+    const { changed } = substituteInTree(root, {
+      '{{PROJECT_NAME_LOWER}}': 'demo',
+      '{{APP_PATH}}': 'apps/web',
+    });
+    expect(changed).toContain('package.json');
+    const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
+    expect(pkg.scripts.dev).toBe('pnpm -C apps/web dev');
+    expect(scanRemainingTokens(root)).toEqual([]);
+  });
+
+  it('TS-U8-02: scanRemainingTokens flags surviving {{BROKEN_TOKEN}} with file and line number', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'ts-u8-02-'));
+    mkdirSync(path.join(root, 'docs'), { recursive: true });
+    mkdirSync(path.join(root, '.shiftstone', 'packs', 'p'), { recursive: true });
+    mkdirSync(path.join(root, '.agents', 'skills', 's'), { recursive: true });
+    writeFileSync(path.join(root, 'docs', 'broken.md'), 'line 1\nvalue={{BROKEN_TOKEN}}\n', 'utf8');
+    // Intentional template dirs must be ignored
+    writeFileSync(path.join(root, '.shiftstone', 'packs', 'p', 'tpl.md'), '{{INTENTIONAL_TEMPLATE}}\n', 'utf8');
+    writeFileSync(path.join(root, '.agents', 'skills', 's', 'SKILL.md'), '{{INTENTIONAL_SKILL}}\n', 'utf8');
+
+    const violations = scanRemainingTokens(root);
+    expect(violations).toEqual([
+      { file: 'docs/broken.md', line: 2, token: '{{BROKEN_TOKEN}}' },
+    ]);
   });
 });

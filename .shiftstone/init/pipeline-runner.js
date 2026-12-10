@@ -10,11 +10,15 @@
  *   - LOCK-INIT-04 (Modular Pipeline Registry)
  */
 
+import { exec } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { evaluateGateResolution } from './interview.js';
+import { generateDayOneProductPlan } from './init-plan-generator.js';
 import { getNextPendingStep, loadState, saveCheckpoint } from './session-state.js';
+import { scanRemainingTokens } from './variables.js';
 import { normalizeToDesignTokens } from './brand-importer.js';
 import {
   synthesizeBrandPalettes,
@@ -470,7 +474,7 @@ export async function executeTier2PlanPhase({
  * @param {string} [options.root] - Workspace root directory.
  * @param {string} [options.planPath] - Path to plan suite directory.
  * @param {Record<string, Function>} [options.handlers] - Map of phaseId => handler function.
- * @param {Function} [options.onPhaseProgress] - Callback invoked before each phase.
+ * @param {(phaseId: string) => (void | Promise<void>)} [options.onPhaseProgress] - Callback invoked before each phase.
  * @param {Record<string, any>} [options.context] - Shared execution context.
  * @returns {Promise<{ status: string, completedPhases: string[], totalPhases: number }>}
  */
@@ -507,10 +511,113 @@ export async function orchestrateInitializationLifecycle({
     completedPhases.push(phase.phaseId);
   }
 
+  let dayOnePlan = null;
+  if (context.generateDayOnePlan !== false && context.projectName) {
+    dayOnePlan = generateDayOneProductPlan(root, context);
+  }
+
   return {
     status: 'completed',
     completedPhases,
     totalPhases: phases.length,
+    dayOnePlanPath: dayOnePlan?.suiteRelPath || null,
+  };
+}
+
+const execAsync = promisify(exec);
+
+/**
+ * L2.5 Runtime Preflight Smoke Gate (REQ-14, AC-U14-02).
+ * Verifies zero un-interpolated tokens, typecheck, build, and optional HTTP probe
+ * before initialization completion / receipt emission.
+ *
+ * @param {Object} [options]
+ * @param {string} [options.root] - Workspace root directory.
+ * @param {string} [options.appPath] - Target application directory relative to root.
+ * @param {Function} [options.execFn] - Optional command runner `(cmd, { cwd }) => Promise<{ exitCode, stdout?, stderr? }>`.
+ * @param {Function} [options.probeHttpFn] - Optional dev-server HTTP 200 probe `() => Promise<{ ok: boolean, status?: number }>`.
+ * @returns {Promise<{ passed: boolean, exitCode: number, stage?: string, errors?: string[], error?: string, checks?: string[] }>}
+ */
+export async function runRuntimeSmokeGate({
+  root = process.cwd(),
+  appPath = 'apps/web',
+  execFn,
+  probeHttpFn,
+} = {}) {
+  const tokenViolations = scanRemainingTokens(root, {
+    skipDirs: new Set(['.git', 'node_modules', '.shiftstone/tmp', '.shiftstone/packs']),
+  });
+  if (tokenViolations.length > 0) {
+    return {
+      passed: false,
+      exitCode: 1,
+      stage: 'tokens',
+      errors: tokenViolations.map((v) => `${v.file}:${v.line}: ${v.token}`),
+    };
+  }
+
+  const runCmd =
+    typeof execFn === 'function'
+      ? execFn
+      : async (cmd, opts) => {
+          try {
+            const { stdout, stderr } = await execAsync(cmd, opts);
+            return { exitCode: 0, stdout, stderr };
+          } catch (err) {
+            return {
+              exitCode: typeof err?.code === 'number' ? err.code : 1,
+              stdout: err?.stdout || '',
+              stderr: err?.stderr || err?.message || String(err),
+            };
+          }
+        };
+
+  const normAppPath = appPath.replace(/\\/g, '/');
+  const typecheckRes = await runCmd(`pnpm -C ${normAppPath} typecheck`, { cwd: root });
+  if (!typecheckRes || typecheckRes.exitCode !== 0) {
+    return {
+      passed: false,
+      exitCode: typecheckRes?.exitCode || 1,
+      stage: 'typecheck',
+      error: typecheckRes?.stderr || 'Typecheck failed during L2.5 smoke gate.',
+    };
+  }
+
+  const buildRes = await runCmd(`pnpm -C ${normAppPath} build`, { cwd: root });
+  if (!buildRes || buildRes.exitCode !== 0) {
+    return {
+      passed: false,
+      exitCode: buildRes?.exitCode || 1,
+      stage: 'build',
+      error: buildRes?.stderr || 'Build failed during L2.5 smoke gate.',
+    };
+  }
+
+  if (typeof probeHttpFn === 'function') {
+    try {
+      const probeRes = await probeHttpFn();
+      if (!probeRes || probeRes.ok === false) {
+        return {
+          passed: false,
+          exitCode: 1,
+          stage: 'http-probe',
+          error: `HTTP probe returned non-OK status (${probeRes?.status ?? 'unknown'}).`,
+        };
+      }
+    } catch (err) {
+      return {
+        passed: false,
+        exitCode: 1,
+        stage: 'http-probe',
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  return {
+    passed: true,
+    exitCode: 0,
+    checks: ['tokens', 'typecheck', 'build', ...(typeof probeHttpFn === 'function' ? ['http-probe'] : [])],
   };
 }
 

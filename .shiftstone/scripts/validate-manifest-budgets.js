@@ -79,17 +79,18 @@ export function run({ strict = false } = {}) {
     }
   }
 
-  // 5. generated INDEX in AGENTS.md lists every skill
+  // 5. generated Skill INDEX pointer in AGENTS.md matches manifest count & registry pointer
   const agents = readFileSync(path.join(ROOT, 'AGENTS.md'), 'utf8');
   const indexMatch = /<!-- SKILL-INDEX:BEGIN -->([\s\S]*?)<!-- SKILL-INDEX:END -->/.exec(agents);
   if (!indexMatch) {
     problems.push('AGENTS.md missing SKILL-INDEX markers');
   } else {
-    const index = indexMatch[1];
-    for (const skill of manifest.spec.skills) {
-      if (!index.includes(skill.name)) {
-        problems.push(`AGENTS.md Skill INDEX does not list "${skill.name}" (rerun generate-skills-manifest.js)`);
-      }
+    const index = indexMatch[1].trim();
+    const expectedCount = `${manifest.spec.skills.length} skill`;
+    if (!index.includes('skills-manifest.yaml') || !index.includes(expectedCount)) {
+      problems.push(
+        `AGENTS.md Skill INDEX pointer must reference skills-manifest.yaml and "${expectedCount}" (rerun generate-skills-manifest.js)`,
+      );
     }
   }
 

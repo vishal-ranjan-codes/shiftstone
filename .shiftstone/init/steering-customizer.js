@@ -154,8 +154,8 @@ export function generateGlobalRule(context = {}) {
  * Dynamically generates bible-rules.md based on the active Bible taxonomy,
  * mapping source files in apps/<app>/ directly to corresponding modular Bible files.
  *
- * @param {object} [taxonomy] Active Bible taxonomy descriptor
- * @param {object} [options]
+ * @param {import('./bible-topology.js').BibleTaxonomy} [taxonomy] Active Bible taxonomy descriptor
+ * @param {{ context?: Record<string, any>, appPath?: string }} [options]
  * @returns {string} Markdown content with YAML frontmatter
  */
 export function generateBibleRule(taxonomy, options = {}) {
@@ -342,10 +342,10 @@ export function generateBibleRule(taxonomy, options = {}) {
  * Applies custom steering rules to a target workspace.
  *
  * @param {string} root Target workspace root
- * @param {object} context Discovery context
- * @param {object} [taxonomy] Evaluated Bible taxonomy
+ * @param {Record<string, any>} context Discovery context
+ * @param {import('./bible-topology.js').BibleTaxonomy} [taxonomy] Evaluated Bible taxonomy
  * @param {object} [options]
- * @returns {object} Write result
+ * @returns {{ success: true, paths: { product: string, global: string, bibleRules: string } }} Write result
  */
 export function applySteeringCustomization(root, context, taxonomy, options = {}) {
   if (!taxonomy) {

@@ -17,6 +17,11 @@ function isProcessAlive(pid) {
 
 /**
  * Executes a callback holding an exclusive lock on the suite.
+ * @template T
+ * @param {string} root
+ * @param {string} suite
+ * @param {() => T} callback
+ * @returns {T} whatever the callback returns
  */
 export function withLock(root, suite, callback) {
   const outputDir = resolveRepoPath(root, `${suite}/output`, { mustExist: false });
@@ -159,6 +164,43 @@ export function commitTransaction(root, suite, { oldRevision, newRevision, hando
  * @param {string} suite
  * @param {{ handoff: any, handoffRef: any, expectedRevision?: number | null, logEntry?: string | null, updateReadme?: boolean, options?: any }} params
  */
+export function saveBrakesState(root, suite, brakesState) {
+  return withLock(root, suite, () => {
+    const brakesPath = resolveRepoPath(root, `${suite}/output/brakes-state.json`, { mustExist: false });
+    fs.mkdirSync(path.dirname(brakesPath), { recursive: true });
+    const temp = `${brakesPath}.tmp.${Date.now()}`;
+    fs.writeFileSync(temp, JSON.stringify(brakesState, null, 2) + '\n', 'utf8');
+    fs.renameSync(temp, brakesPath);
+    return brakesState;
+  });
+}
+
+export function loadBrakesState(root, suite) {
+  const brakesPath = resolveRepoPath(root, `${suite}/output/brakes-state.json`, { mustExist: false });
+  if (!fs.existsSync(brakesPath)) return {};
+  try {
+    return JSON.parse(fs.readFileSync(brakesPath, 'utf8')) || {};
+  } catch (_) {
+    return {};
+  }
+}
+
+/**
+ * Atomically persists one phase handoff plus the re-derived suite state under the
+ * suite lock. Throws an `exitCode: 3` error on lock contention or when
+ * `expectedRevision` no longer matches the stored revision (compare-and-set).
+ * @param {string} root
+ * @param {string} suite
+ * @param {{
+ *   handoff: any,
+ *   handoffRef: { path: string, sha256: string },
+ *   expectedRevision?: number|null,
+ *   logEntry?: string|null,
+ *   updateReadme?: boolean,
+ *   options?: object
+ * }} params
+ * @returns {{ state: any, revision: number }}
+ */
 export function savePhaseState(
   root,
   suite,
@@ -200,7 +242,7 @@ export function savePhaseState(
 
     const allIssues = [...handoffs.values()].flatMap((h) => h.issues || []);
     const projectedPhases = plan.manifest.phases.map((p) => {
-      return projectPhase(root, plan, p, handoffs.get(p.phaseId) || null, { ...options, issues: allIssues });
+      return projectPhase(root, plan, p, handoffs.get(p.phaseId) || null, { ...options, issues: allIssues, suiteHandoffs: handoffs });
     });
 
     const newRevision = currentRevision + 1;

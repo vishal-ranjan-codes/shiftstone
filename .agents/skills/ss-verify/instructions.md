@@ -1,17 +1,17 @@
-# ss-verify — Mandatory Outer Gate & Checker Protocol
+# ss-verify — Mandatory Outer Gate & Risk-Adaptive Verification Protocol
 
-Procedure for running the 5-Step Verification Gate and spawning a disjoint Checker subagent to seal completed backlog items.
+Procedure for running the canonical `L1–L5` Verification Ladder, Risk-Adaptive `L4` Checker (`fast-diff` vs. `frontier-disjoint`), and HEC calibration before sealing tasks (`[x]`) or releases.
 
 ---
 
 ## Iron Law
 
-1. **Maker ≠ Checker Invariant:** The agent verifying work MUST operate in a fresh, disjoint context. An agent must NEVER self-approve its own implementation turn.
-2. **Two-Gate Approval Standard (LOCK-03):** To mark a task complete (`[x]`), the review must pass BOTH gates:
-   - **Gate A (Zero-Tolerance Invariant):** Zero unresolved `critical` or `high` findings (`confidence >= 0.8`), and `hallucination` score must be 2/2.
+1. **Maker ≠ Checker Invariant:** The verifying agent MUST run in a fresh, disjoint context; a maker never self-approves.
+2. **Two-Gate Approval Standard (LOCK-03):** Marking `[x]` requires passing BOTH gates:
+   - **Gate A (Zero-Tolerance):** Zero unresolved `critical` or `high` findings (`confidence >= 0.8`), and `hallucination` score `2/2`.
    - **Gate B (Calibrated Quality Gate):** Weighted `normalizedScore >= 80` (`0.8 / 1.0`).
-3. **Mandatory Strict Mode on Irreversible Actions:** Invoking `/ss-push`, `/ss-deploy`, or destructive migrations requires `--strict` mode (frontier model tier on a different model family).
-4. **Physical Disk Output Only:** Verification evidence is attached directly to the task in `docs/backlog/` or recorded in `docs/reports/`. Never output to temporary IDE brain artifacts.
+3. **Strict Cross-Family Mode on Irreversible Actions:** `/ss-push`, `/ss-deploy`, destructive migrations, and `high`-risk / suite-end phases require `frontier-disjoint` (`--strict` on a disjoint model family via `.shiftstone/context/model-routing.yaml`).
+4. **Physical Disk Output Only:** Record receipts in `docs/backlog/`, `docs/reports/`, or `docs/plans/<suite>/output/`; never use temporary IDE brain artifacts.
 
 ---
 
@@ -19,102 +19,69 @@ Procedure for running the 5-Step Verification Gate and spawning a disjoint Check
 
 | Excuse / Rationalization | Reality & Anti-Bypass Rule |
 |---|---|
-| *"The test passed in my previous turn, so I can mark it [x] directly."* | **Forbidden.** Step 1 requires fresh evidence gathering without relying on cached assumptions or maker memory. |
-| *"The score is 78/100, which is close enough to 80."* | **Forbidden (Gate B).** 80 is a hard floor. A score below 80 is a refusal (`blocked`), not a negotiation. |
-| *"I don't need to run lint or typecheck because Vitest passed."* | **Forbidden.** Step 2 mandates deterministic L1/L2 checks across compiler, linter, and tests. |
-| *"Release bundle can be emitted without running full workspace validation."* | **Forbidden.** Production releases mandate cumulative `validate:workspace` and `validate-release-evidence.js`. |
+| *"Tests passed earlier, so I can mark [x] directly."* | **Forbidden.** Step 1 requires fresh command receipts without cached maker assumptions. |
+| *"Score is 78/100, close enough to 80."* | **Forbidden (Gate B).** 80 is a hard floor; `< 80` halts as `blocked`. |
+| *"I'll run the whole monorepo suite for a 1-file edit."* | **Forbidden (Velocity Rule).** Inner gear runs targeted tests (`test:changed` / touched file); reserve full sweeps for seal/pre-push. |
+| *"Vitest passed so I can skip anti-gaming / lint."* | **Forbidden.** `L1.5+` (`check-anti-gaming.js`) and typecheck/lint are mandatory deterministic checks. |
 
 ---
 
 ## The 5-Step Gate Function
 
 ### Step 1: Fresh Evidence Gathering
-- Assemble the complete evidence package without maker self-assessment:
-  - Task specification and acceptance criteria from `docs/backlog/`.
-  - Full `git diff` of modified files.
-  - Declared Bible chapters and ADRs touched.
+Assemble task `AC-*` criteria from `docs/backlog/` or `docs/plans/`, `git diff` of modified files, and touched `docs/bible/` chapters / ADRs.
 
-### Step 2: Deterministic Test & Linter Execution (Application-First Contract)
-- Determine target test boundary by evaluating the change set:
-  1. **Identify Change Scope:** Inspect the files modified in the diff.
-  2. **Select Deterministic Verification Command:**
-     - **Case A — Application Changes:** If the diff touches application paths (e.g. `apps/**`, `workers/**`, `src/**`) and no files under `.shiftstone/**`:
-       Execute the application commands declared in root `package.json`:
-       ```bash
-       npm run typecheck && npm run lint && npm test
-       ```
-       *(Note: `npm test` targets the application test boundary `{{APP_PATH}}`. A broken route, loader, or auth guard in the app fails here deterministically).*
-     - **Case B — Engine Changes:** If the diff touches `.shiftstone/**`:
-       Execute the engine test suites:
-       ```bash
-       npm run typecheck:engine && npm run lint:engine && npm run test:engine
-       ```
-     - **Case C — Full Monorepo / Day 0 / Ambiguous:** If the diff touches both or no application directory exists yet:
-       Execute both application and engine suites.
-- If any deterministic command exits non-zero, halt immediately: state is `blocked`.
+### Step 2: Deterministic Test & Linter Execution (Targeted Inner-Gear First)
+Evaluate diff scope and execute the lowest sufficient deterministic command:
+- **Case A — Application Changes:** Diff touches `apps/**`, `workers/**`, `src/**` with zero `.shiftstone/**` changes:
+  ```bash
+  npm run typecheck && npm run lint && npm test
+  ```
+  *(Targets `{{APP_PATH}}` natively; broken app code halts verification even if engine tests are green.)*
+- **Case B — Engine Changes:** Diff touches `.shiftstone/**`, `.agents/skills/ss-*`, `bin/**`, or `packs/**`:
+  ```bash
+  npm run typecheck:engine && npm run lint:engine && npm run test:engine
+  ```
+  If root `package.json` declares `verify:migration`, run `npm run verify:migration` before `APPROVED`.
+- **Case C — Full Monorepo / Day 0 / Ambiguous:** Diff touches both surfaces (or no app directory exists yet) → run both suites plus `npm run verify:migration` when present.
 
-#### Worked Example: Audit Finding F7 Scenario
-In audit finding F7, a developer introduces a syntax or type error into a dashboard route module (`apps/web/src/routes/dashboard.tsx`).
-1. Step 1 gathers the diff touching `apps/web/src/routes/dashboard.tsx`.
-2. Step 2 evaluates the diff scope: touches `apps/**`, zero changes in `.shiftstone/**` $\rightarrow$ Case A applies.
-3. Step 2 executes `npm test` (or `npm run typecheck`).
-4. Result: `apps/web` test runner fails with exit code 1 due to the broken dashboard route.
-5. Verification halts immediately with state `blocked`. The task transition to `[x]` is deterministically rejected, even though all 505 engine tests in `npm run test:engine` are green.
+Collapse passing output to 1 receipt line; preserve bounded raw stderr excerpts (`<= 100` lines) on failure and halt as `blocked`.
 
-### Step 3: Boundary & Anti-Gaming Regression Check
-- Inspect diff for anti-gaming violations:
-  - Confirm no deleted test files or reduced assertion counts.
-  - Confirm no test bypass modifiers (`.skip`, `.only`, `test.todo`).
-  - Confirm no suppressed compiler warnings (`@ts-ignore`, `eslint-disable`).
+### Step 3: `L1.5+` Anti-Gaming & `L2+` Diff-Scoped Mutation
+- Run `node .shiftstone/scripts/check-anti-gaming.js` to block assertion-count drops, `.skip`/`.only`/`test.todo`, `@ts-ignore`/`eslint-disable`, or holdout tampering.
+- For `high`-risk code diffs, run `L2+` diff-scoped mutation (`node .shiftstone/scripts/run-diff-mutation.js`, $\le 90$s cap, $\ge 70\%$/$80\%$ kill target).
 
-### Step 4: Disjoint Checker Subagent Evaluation
-- Spawn a Checker subagent using [resources/checker-prompt.md](./resources/checker-prompt.md).
-- Model selection resolves via `.shiftstone/context/model-routing.yaml` (task-class advisory tiers with maker-disjoint Checker family).
-- **Evaluation Lens Resolution (LOCK-B5):**
-  - **For Application-Scoped Diffs:** The Checker briefing focuses on application domain contracts (route loaders, form actions, database migrations, auth guards, active-pack stack invariants resolved from the active pack's checker lenses).
-  - **For Engine-Scoped Diffs (`.shiftstone/**`):** The Checker briefing focuses on OS-harness invariants, budget ceilings, and framework-level regression gates.
-- Checker evaluates the 5 Universal Dimensions (`task_success`, `tool_use_quality`, `trajectory_compliance`, `hallucination`, `response_quality`).
-- Compute normalized score and evaluate Gate A and Gate B.
+### Step 4: Risk-Adaptive Disjoint Checker (`L4` + `L5` Calibration)
+Resolve Checker tier via `.shiftstone/context/model-routing.yaml` (and `node .shiftstone/scripts/plan.js checker-spec` for plan phases):
+- **`fast-diff`** (`low`/`standard` diffs $\le 150$ LOC): lightweight spec + receipt check.
+- **`frontier-disjoint`** (`high` risk, `> 150` LOC cliff, suite-end rollups, irreversible actions): spawn [resources/checker-prompt.md](./resources/checker-prompt.md) on a maker-disjoint model family.
+- **Evaluation Lens (LOCK-B5):** App diffs use active-pack lenses (routes, actions, RLS, auth); engine diffs use harness invariants, budgets, and parity gates.
+- Score the 5 Universal Dimensions (`task_success`, `tool_use_quality`, `trajectory_compliance`, `hallucination`, `response_quality`) against `Gate A` and `Gate B >= 80`. Log human calibration overrides to `flywheel.js` (`kappa >= 0.70`, `FAR <= 5%/10%`).
 
 ### Step 5: Gated State Transition
-- **If Approved:** Mark backlog item `[/]` $\rightarrow$ `[x]` with signature:
-  `[x] <task> — verified by <model-family> @ <score> (<date>)`
-- **If Rejected:** Mark state `blocked`, report exact rubric gaps, and hand off to maker for remediation.
+- **Approved:** Mark `[/]` → `[x]` with `[x] <task> — verified by <model-family> @ <score> (<date>)`.
+- **Rejected:** Set `blocked`, report exact rubric gaps, and return for remediation.
 
 ---
 
-## Release Verification Gate & Evidence Bundling
-
-When verifying a production release bundle (`docs/reports/release-evidence/REL-vX.Y.Z.json`):
-1. Execute full workspace validation pipeline:
-   ```bash
-   npm run validate:workspace
-   ```
-2. Validate release certification bundle:
-   ```bash
-   node .shiftstone/scripts/validate-release-evidence.js
-   ```
-   Requires:
-   - Green L1 (typecheck/lint), L1.5 (anti-gaming), L2 (tests), L3 (build/smoke).
-   - L4 Checker report with verdict `APPROVED` (`status: "APPROVED"`).
-   - L5 human approval artifact (`APR-YYYYMMDD-XXX.json`) signed by verified human identity.
-   - Trials summary: 3 harness trials + 6 factory trials passed.
-   - Zero open critical bugs in `docs/bugs/open-bugs.md`.
+## Release Verification Gate (`REL-vX.Y.Z.json`)
+Run `npm run validate:workspace` and `node .shiftstone/scripts/validate-release-evidence.js` (requires green `L1–L3`, `APPROVED` `L4` report, signed `L5` `APR-YYYYMMDD-XXX.json`, all trials passing, zero open critical bugs).
 
 ---
 
 ## Verification Ladder
 
-- **L1 (Deterministic):** Typecheck, lint, and unit test suites exit 0.
-- **L2 (Anti-Gaming):** Diff contains zero suppression flags or assertion drops.
-- **L3 (Documentation):** Bible contracts and CHANGELOG updated.
-- **L4 (Checker Verdict):** Checker subagent returns Gate A = true and Gate B score $\ge 80$.
-- **L5 (Signed Evidence):** Backlog item updated with verifiable signature; for releases, validated `release-evidence/v1` bundle.
+- **L1 (Deterministic):** Targeted tests (`test:changed` / `Case A–C`), typecheck, and lint exit 0.
+- **L1.5+ (Anti-Gaming & Assertion Strength):** `check-anti-gaming.js` detects zero skipped/weakened assertions or suppressions.
+- **L2/L2+ (Schema, Budget & High-Risk Mutation):** `validate-workspace` / `check-rule-budget.js --ci` and `run-diff-mutation.js` (on `high` risk) pass.
+- **L3 (Field Truth & Holdouts):** `npm run parity:lab` / `verify-framework-migration.js` and unexposed holdouts pass.
+- **L4 (Risk-Adaptive Judge):** `fast-diff` ($\le 150$ LOC `low`/`standard`) or `frontier-disjoint` (`high`/suite-end) clears `Gate A` and `Gate B >= 80`.
+- **L5 (Human Sign-Off & HEC Calibration):** Signed `[x]` transition / `APR-*` approval and calibration telemetry (`kappa >= 0.70`).
 
 ---
 
 ## Terminal States
 
-- `success`: Task verified, score $\ge 80$, backlog updated to `[x]`.
-- `blocked`: Checker score $< 80$, L1 check failed, missing Level 5 human approval, or superseded stage contract; execution refused.
-- `escalated`: Disputed rubric scoring or ambiguous requirement requiring human developer architectural judgment (non-mechanical).
+- `success`: `L1–L5` passed, score $\ge 80$, backlog/phase updated.
+- `blocked`: Any `L1–L3` check failed, `L4` score $< 80$, missing `L5` approval, or superseded input.
+- `escalated`: Disputed calibration score or ambiguous requirement requiring human judgment.

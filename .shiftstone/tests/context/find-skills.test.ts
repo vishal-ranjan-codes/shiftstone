@@ -32,11 +32,12 @@ describe('WS-A / WS-G — find-skills universal core skill registration', () => 
     expect(entry?.tokenCost).toBeGreaterThan(0);
   });
 
-  it('is indexed in AGENTS.md SKILL-INDEX block', async () => {
+  it('is indexed via skills-manifest pointer in AGENTS.md SKILL-INDEX block', async () => {
     const agentsContent = await readFile(path.join(REPO_ROOT, 'AGENTS.md'), 'utf8');
     const indexMatch = agentsContent.match(/<!-- SKILL-INDEX:BEGIN -->([\s\S]*?)<!-- SKILL-INDEX:END -->/);
     expect(indexMatch).toBeTruthy();
-    expect(indexMatch?.[1]).toContain('find-skills');
+    expect(indexMatch?.[1]).toContain('skills-manifest.yaml');
+    expect(indexMatch?.[1]).toMatch(/\d+\s+skills/);
   });
 
   it('is NOT gitignored (git check-ignore returns exit code 1 due to .gitignore negation)', () => {

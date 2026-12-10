@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -89,5 +89,64 @@ describe('7.5 — starter packs', () => {
       expect(second.created).toEqual([]);
       expect(readFileSync(readme, 'utf8')).toBe('KEEP-ME-SENTINEL\n');
     }
+  });
+
+  it('TS-U7-01: rr8-supabase-cf scaffold ingests starter files unconditionally without --clone-starter', async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'ts-u7-01-'));
+    const starterDir = path.join(root, 'frameworks', 'template-react-router8-supabase');
+    mkdirSync(path.join(starterDir, 'app', 'components'), { recursive: true });
+    writeFileSync(
+      path.join(starterDir, 'package.json'),
+      JSON.stringify({ name: 'starter', private: true, scripts: { dev: 'react-router dev' } }),
+      'utf8',
+    );
+    writeFileSync(path.join(starterDir, 'app', 'globals.css'), '@import "tailwindcss";\n', 'utf8');
+    writeFileSync(path.join(starterDir, 'app', 'routes.ts'), 'export default [];\n', 'utf8');
+    writeFileSync(path.join(starterDir, 'app', 'components', 'Button.tsx'), 'export const Button = () => null;\n', 'utf8');
+
+    const pack = loadPack(REPO_ROOT, 'rr8-supabase-cf');
+    const script = path.join(pack.dir, pack.manifest.hooks?.pre_init ?? './scaffold-script.js');
+    const mod = (await import(pathToFileURL(script).href)) as {
+      run: (ctx: unknown) => Promise<{ cloned: boolean }>;
+    };
+
+    const composed = { name: 'rr8-supabase-cf', manifest: pack.manifest, effectiveAppPath: 'apps/web' };
+    // Deliberately omit cloneStarter to verify unconditional ingestion
+    const result = await mod.run({
+      root,
+      composition: { archetypes: [composed] },
+      archetype: composed,
+      answers: { projectName: 'Demo', layout: 'monorepo' },
+    });
+
+    expect(result.cloned).toBe(true);
+    expect(existsSync(path.join(root, 'apps', 'web', 'package.json'))).toBe(true);
+    expect(existsSync(path.join(root, 'apps', 'web', 'app', 'globals.css'))).toBe(true);
+    expect(existsSync(path.join(root, 'apps', 'web', 'app', 'routes.ts'))).toBe(true);
+    expect(existsSync(path.join(root, 'apps', 'web', 'app', 'components', 'Button.tsx'))).toBe(true);
+  });
+
+  it('TS-U7-02: rr8-supabase-cf scaffold fails loudly when starter artifacts are missing', async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'ts-u7-02-'));
+    const pack = loadPack(REPO_ROOT, 'rr8-supabase-cf');
+    const script = path.join(pack.dir, pack.manifest.hooks?.pre_init ?? './scaffold-script.js');
+    const mod = (await import(pathToFileURL(script).href)) as {
+      run: (ctx: unknown) => Promise<{ cloned: boolean }>;
+    };
+
+    const composed = { name: 'rr8-supabase-cf', manifest: pack.manifest, effectiveAppPath: 'apps/web' };
+    await expect(
+      mod.run({
+        root,
+        composition: { archetypes: [composed] },
+        archetype: composed,
+        answers: {
+          projectName: 'Demo',
+          layout: 'monorepo',
+          starterPath: path.join(root, 'missing-starter'),
+          starterRepo: 'file:///nonexistent-repo-that-must-fail.git',
+        },
+      }),
+    ).rejects.toThrow(/missing required starter/i);
   });
 });

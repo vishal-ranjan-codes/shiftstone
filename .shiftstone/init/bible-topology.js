@@ -163,10 +163,36 @@ export function formatChapterNum(num) {
 }
 
 /**
+ * @typedef {Object} BibleChapter
+ * @property {string} number   Chapter number ("00", "01", …) or the literal "PRD".
+ * @property {string} slug     Directory slug, e.g. "01-architecture" or "00-product-and-vision".
+ * @property {string} name     Bare chapter name without numeric prefix.
+ * @property {string} title    Display title of the chapter.
+ * @property {string[]} files  Topic markdown files provisioned for the chapter.
+ */
+
+/**
+ * @typedef {Object} BibleTaxonomyChanges
+ * @property {string[]} added                       Chapter names injected for this archetype.
+ * @property {string[]} removed                     Chapter slugs pruned for this archetype.
+ * @property {Array<{from: string, to: string}>} transformed   Chapters renamed/transformed in place.
+ */
+
+/**
+ * @typedef {Object} BibleTaxonomy
+ * @property {string} productType            Resolved archetype identifier (e.g. "cli_devtool").
+ * @property {boolean} hasFrontend           Whether the taxonomy keeps a frontend chapter.
+ * @property {BibleChapter[]} chapters       Ordered chapters (universal product chapters first).
+ * @property {string[]} chapterSlugs         Directory slugs of all chapters.
+ * @property {BibleTaxonomyChanges} changes  Diff of the archetype-specific restructuring.
+ * @property {string} rationale              Human-readable explanation of the selected taxonomy.
+ */
+
+/**
  * Evaluates the optimal Bible taxonomy given interview context / project data.
  *
  * @param {Record<string, any>} projectContext
- * @returns {object} Evaluated taxonomy descriptor
+ * @returns {BibleTaxonomy} Evaluated taxonomy descriptor
  */
 export function evaluateTaxonomy(projectContext = {}) {
   const typeStr = (
@@ -568,12 +594,19 @@ ${dirs.map((d) => `- [${d}/](./${d}/index.md)`).join('\n')}
 }
 
 /**
+ * @typedef {Object} BibleRestructureResult
+ * @property {boolean} success        Always true on completion (failures throw).
+ * @property {BibleTaxonomy} taxonomy The taxonomy applied during restructuring.
+ * @property {number} chaptersCount   Number of chapters provisioned on disk.
+ */
+
+/**
  * Autonomously restructures docs/bible/ to match the evaluated taxonomy.
  *
  * @param {string} root Workspace root
- * @param {object} [taxonomy] Evaluated taxonomy (or auto-evaluates from context)
- * @param {object} [options]
- * @returns {object} Result of restructuring
+ * @param {BibleTaxonomy} [taxonomy] Evaluated taxonomy (or auto-evaluates from context)
+ * @param {{ context?: Record<string, any>, timestamp?: string }} [options]
+ * @returns {Promise<BibleRestructureResult>} Result of restructuring
  */
 export async function restructureBible(root, taxonomy, options = {}) {
   if (!taxonomy) {

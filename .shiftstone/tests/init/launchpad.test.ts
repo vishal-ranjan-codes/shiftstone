@@ -7,7 +7,8 @@
  *   - Unit U12 (AC-U12-01, AC-U12-02, AC-U12-03, TS-U12-01)
  */
 
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
@@ -16,6 +17,8 @@ import {
   injectLaunchpadIntoAgentsMd,
   renderLaunchpadMarkdown,
 } from '../../init/launchpad.js';
+import { generateDayOneProductPlan } from '../../init/init-plan-generator.js';
+import { runRuntimeSmokeGate } from '../../init/pipeline-runner.js';
 import { createReceipt, loadReceipt, writeReceipt } from '../../init/receipt.js';
 import { saveCheckpoint } from '../../init/session-state.js';
 import { makeWorkspace } from './workspace-fixture.js';
@@ -168,5 +171,77 @@ describe('Unit U12 — Scalable Next-Steps Launchpad (REQ-INIT-11, LOCK-INIT-11)
     const markdown = renderLaunchpadMarkdown(launchpad);
     expect(markdown).toContain('`/ss-brand`');
     expect(markdown).toContain('Brand identity was deferred during initialization');
+  });
+
+  it('TS-U14-01 (L1): launchpad + Day-1 plan wiring injects /ss-execute-plan docs/plans/phase-1-* into AGENTS.md', async () => {
+    const root = await makeWorkspace();
+    const dayOne = generateDayOneProductPlan(root, { projectName: 'PulseGrid' });
+    expect(dayOne.suiteRelPath).toBe('docs/plans/phase-1-pulsegrid');
+
+    const state = {
+      session_id: 'init-day1-session',
+      completed_steps: ['gate_1_problem_space'],
+      skipped_steps: [],
+      context_data: {
+        projectName: 'PulseGrid',
+        packageManager: 'pnpm',
+        dayOnePlanPath: dayOne.suiteRelPath,
+      },
+    };
+
+    finalizeLaunchpad({ root, state });
+    const agentsMd = readFileSync(path.join(root, 'AGENTS.md'), 'utf8');
+    expect(agentsMd).toContain('/ss-execute-plan docs/plans/phase-1-pulsegrid');
+  });
+
+  it('TS-U14-02 (L2): runRuntimeSmokeGate halts with non-zero exitCode before receipt emission when typecheck fails', async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'smoke-gate-'));
+    writeFileSync(path.join(root, 'AGENTS.md'), '# BrokenApp\n', 'utf8');
+    const state = {
+      session_id: 'init-smoke-fail',
+      completed_steps: ['gate_1_problem_space'],
+      skipped_steps: [],
+      context_data: {
+        projectName: 'BrokenApp',
+        packageManager: 'pnpm',
+      },
+    };
+
+    try {
+      const smokeRes = await runRuntimeSmokeGate({
+        root,
+        appPath: 'apps/web',
+        execFn: async (cmd: string) => {
+          if (cmd.includes('typecheck')) {
+            return { exitCode: 1, stderr: 'TS2322: Type string is not assignable to number' };
+          }
+          return { exitCode: 0, stdout: 'ok' };
+        },
+      });
+      expect(smokeRes.passed).toBe(false);
+      expect(smokeRes.exitCode).toBe(1);
+      expect(smokeRes.stage).toBe('typecheck');
+
+      const finalizeRes = await finalizeLaunchpad({
+        root,
+        state,
+        runSmokeGate: true,
+        smokeGateOptions: {
+          appPath: 'apps/web',
+          execFn: async (cmd: string) => {
+            if (cmd.includes('typecheck')) {
+              return { exitCode: 1, stderr: 'Typecheck failed' };
+            }
+            return { exitCode: 0, stdout: 'ok' };
+          },
+        },
+      });
+
+      expect(finalizeRes.halted).toBe(true);
+      expect(finalizeRes.exitCode).toBe(1);
+      expect(existsSync(path.join(root, '.workspace-init-receipt.json'))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

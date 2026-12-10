@@ -327,7 +327,7 @@ describe('Phase 2: Product-Grounded Dynamic Palette Synthesis Engine (U3, U4)', 
         expect(result.skipped).toBe(false);
         expect(promptCalled).toBe(true);
         expect(result.selectedPalette).toBeDefined();
-        expect(result.selectedPalette.primary).toMatch(/^oklch\(/);
+        expect(result.selectedPalette!.primary).toMatch(/^oklch\(/);
       });
     });
 
@@ -608,8 +608,15 @@ describe('Phase 2: Product-Grounded Dynamic Palette Synthesis Engine (U3, U4)', 
     });
 
     describe('Unit U11 — Bi-Directional Engine Synchronization & Parity Certification (REQ-11)', () => {
+      // Dual-repo gate: it needs the parent hub checkout, which only exists in the lab.
+      // Inside the published starter, `DEFAULT_CHILD_ROOT` points at a nested copy that is
+      // never created, so the parity assertion is not applicable there — `parity:framework`
+      // and `verify-framework-migration.js` cover the child side from the lab instead.
+      // Same guard convention as tests/scripts/sync-engine.test.ts:275.
+      const childFrameworkPresent = existsSync(path.join(DEFAULT_CHILD_ROOT, '.shiftstone'));
+
       // TS-U11-01 (L1): Automated drift check confirms zero files pending update between parent and child framework.
-      it('TS-U11-01 (L1): automated drift check confirms zero files pending update between parent and child framework', () => {
+      it.runIf(childFrameworkPresent)('TS-U11-01 (L1): automated drift check confirms zero files pending update between parent and child framework', () => {
         const diff = computeEngineDiff({ direction: 'outward' });
         expect(diff.created, `Pending created files: ${diff.created.map((f) => f.rel).join(', ')}`).toHaveLength(0);
         expect(diff.updated, `Pending updated files: ${diff.updated.map((f) => f.rel).join(', ')}`).toHaveLength(0);
@@ -621,7 +628,7 @@ describe('Phase 2: Product-Grounded Dynamic Palette Synthesis Engine (U3, U4)', 
       });
 
       // TS-U11-02 (L2): Parity check confirms critical engine files are identical across parent lab and child starter.
-      it('TS-U11-02 (L2): child framework parity check confirms critical engine files are identical across parent lab and child starter', () => {
+      it.runIf(childFrameworkPresent)('TS-U11-02 (L2): child framework parity check confirms critical engine files are identical across parent lab and child starter', () => {
         const criticalFiles = [
           'init/brand-generator.js',
           'init/brand-importer.js',

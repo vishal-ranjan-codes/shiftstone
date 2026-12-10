@@ -128,6 +128,8 @@ export function evaluateProtectedActionToolUse(
 
 export interface PreflightHookOpts extends ProtectedActionHookOpts {
   enforce?: boolean;
+  /** Overrides the workspace-root receipt file; lets parallel test processes keep independent evidence. */
+  receiptPath?: string;
 }
 
 export function evaluatePreflightToolUse(
@@ -165,7 +167,7 @@ export function evaluatePreflightToolUse(
       continue;
     }
 
-    const check = checkReceipt(target, root);
+    const check = checkReceipt(target, root, { receiptPath: opts.receiptPath });
     if (!check.ok) {
       const remediation = `Run: node .shiftstone/scripts/agent-preflight.js --target "${target}" --verify-cmd "<verification-command>"`;
       return {
