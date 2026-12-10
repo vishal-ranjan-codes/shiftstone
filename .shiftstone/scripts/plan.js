@@ -124,6 +124,10 @@ export function parseArgs(argv) {
       options.reason = argv[++i];
     } else if (arg === '--rebase') {
       options.rebase = true;
+    } else if (arg === '--no-skip') {
+      // Escape hatch: run every automated check even when its watched inputs are unchanged
+      // since phase entry, so a carried-forward result can always be superseded by a real run.
+      options.skipUnchanged = false;
     } else if ((arg === '--active' || arg === '--active-phase') && i + 1 < argv.length) {
       options.activePhase = argv[++i];
     } else if (arg === '--worker' && i + 1 < argv.length) {
@@ -213,7 +217,8 @@ Actions:
   start [--phase <ID>]                  Composite intake: validate, silent preflight, begin/remediate & brief
   resume --phase <ID>                   Validate prerequisites and emit bounded reading packet
   begin --phase <ID>                    Record entry snapshot and preservation inventory
-  verify --phase <ID> [--parallel|--sequential|--check <ID>] Run manifest automated check(s) with output discipline
+  verify --phase <ID> [--parallel|--sequential|--check <ID>] [--no-skip] Run manifest automated check(s) with output discipline
+                                        (--no-skip runs every check even when its watched inputs are unchanged since phase entry)
   seal --phase <ID> [--dry-run]         Synthesize facts, close gate, emit summary.md, progress.md & telemetry
                                         (--dry-run reports sealability + blockers without writing or running checks)
   seal|close --phase <ID> --rebase --reason R

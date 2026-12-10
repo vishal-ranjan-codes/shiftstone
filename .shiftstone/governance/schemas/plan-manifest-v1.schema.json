@@ -387,6 +387,15 @@
           "minItems": 1,
           "uniqueItems": true
         },
+        "watches": {
+          "description": "Trees this check consumes. Absent or empty means the check always runs. When present, a recorded pass may be reused without re-running while sourcePaths plus watches still digest to the recorded bytes, and the verdict goes stale the moment any of those moves; a missing or failed verdict always runs.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RepoPath"
+          },
+          "minItems": 0,
+          "uniqueItems": true
+        },
         "environmentKeys": {
           "type": "array",
           "items": {

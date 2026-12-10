@@ -204,10 +204,9 @@ describe('writeWorkspaceFiles merge semantics (LOCK-B2 / AC-U1-01..04)', () => {
 
     // pnpm.onlyBuiltDependencies added from the manifest declaration
     expect(pkg.pnpm.onlyBuiltDependencies).toEqual(['esbuild', 'workerd']);
-    // Measured 117 s isolated (this test runs a full init composition against a temp workspace), so
-    // the 120 s ceiling only cleared by luck and timed out under suite contention — same budget as
-    // the other full-composition case below.
-  }, 240_000);
+    // Full init composition, measured 117 s isolated; 480 s matches archetype-e2e's composition
+    // budget and absorbs forks-pool contention (a 180 s budget was overrun at ~2.7x load).
+  }, 480_000);
 });
 
 describe('root workspace & TypeScript configs (LOCK-B6 / AC-U3-01..03)', () => {
@@ -244,7 +243,7 @@ describe('root workspace & TypeScript configs (LOCK-B6 / AC-U3-01..03)', () => {
     const code2 = await main([`--root=${withUserConfig}`, '--archetype=fastapi-pg', '--name=PyApp', '--layout=monorepo', '-y']);
     expect(code2).toBe(0);
     expect(JSON.parse(readFileSync(path.join(withUserConfig, 'tsconfig.json'), 'utf8'))).toEqual(sentinel);
-  }, 240_000);
+  }, 480_000);
 });
 
 describe('Unit U13 — PRD-Grounded Backlog Initialization (AC-U13-01, TS-U13-01)', () => {

@@ -112,17 +112,17 @@ describe('preflightSeal', () => {
     expect(rebased.blockers.filter((b: { code: string }) => b.code === 'SNAPSHOT_LINEAGE_DRIFT')).toEqual([]);
   });
 
-  it('TS-U9-03 warns instead of blocking when test files share a root state file', () => {
+  it('TS-U9-03 warns instead of blocking when test files write a shared root state file', () => {
     const root = createStartedRoot();
     writeRel(
       root,
       '.shiftstone/tests/scripts/alpha.test.ts',
-      "const receipt = path.join(root, '.shared-receipt.json');\n"
+      "writeFileSync('.shared-receipt.json', '{}');\n"
     );
     writeRel(
       root,
       '.shiftstone/tests/scripts/beta.test.ts',
-      "const receipt = path.join(root, '.shared-receipt.json');\n"
+      "writeFileSync('.shared-receipt.json', '{}');\n"
     );
 
     const shared = findSharedRootState(root);

@@ -28,12 +28,11 @@ const STACK_TOKENS = /react[ -]?router|supabase|cloudflare|wrangler|tailwind|sha
 
 /**
  * Every test here runs a full `init` composition against a temp workspace (fixture copy of packs,
- * bible, rules and all core skills, then the whole steering/manifest generation). Measured on this
- * host in isolation: 63–72 s per composition, so the previous 60 s ceiling timed out on time alone
- * and masked the assertions behind it. Kept well below the suite's slowest gate so a genuine hang
- * still fails.
+ * bible, rules and all core skills, then the whole steering/manifest generation). Measured 63–72 s
+ * in isolation, but forks-pool contention in a full run pushed the flagship parity case past its
+ * old 180 s budget (>=2.7x load). 480 s absorbs that variance and still fails a genuine hang.
  */
-const INIT_TIMEOUT_MS = 180_000;
+const INIT_TIMEOUT_MS = 480_000;
 
 /**
  * Surfaces init composes for the active workspace. Excludes `packs/` (the

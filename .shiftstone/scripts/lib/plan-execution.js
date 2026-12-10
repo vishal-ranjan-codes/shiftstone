@@ -8,6 +8,7 @@ import {
   computeDefinitionSha256,
   phaseScopes,
   phaseEnvironmentKeys,
+  checkDigestScopes,
   policyInputs,
   dependencyReady,
   effectiveReviewPolicy,
@@ -15,6 +16,7 @@ import {
 import {
   snapshot,
   sha256,
+  computeSliceDigests,
   definitionHash,
   preservationInventory,
   dirtyPaths,
@@ -32,6 +34,10 @@ import { emitPreflightReceiptForPhase, PREFLIGHT_RECEIPT_FILENAME } from '../age
 import { checkAntiGaming } from '../check-anti-gaming.js';
 import { recordPlanRunTelemetry } from '../record-telemetry.js';
 import { OrchestrationBrakes } from '../../harness/brakes/orchestration-brakes.ts';
+
+// Check evidence must stay complete: test suites gate out their slow sign-off
+// files unless SIGNOFF=1 (vitest.config.ts SLOW_TEST_PATHS).
+const RUNNER_ENV = { ...process.env, SIGNOFF: '1' };
 
 function resolveApprovals(root, options, facts, phase, approvalPaths) {
   const approvalRefs = [...(facts.approvalRefs || [])];
@@ -264,6 +270,7 @@ export function verifyCheck(root, suite, phaseId, checkId, options = {}) {
   try {
     const res = spawnSync(executable, args, {
       cwd,
+      env: RUNNER_ENV,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       maxBuffer: 10 * 1024 * 1024,
@@ -322,6 +329,8 @@ export function verifyCheck(root, suite, phaseId, checkId, options = {}) {
     sourceDigest: after.scopeDigest,
     environmentDigest: after.environmentDigest,
     exitCode,
+    // Real command run time, so a seal can sum active machine time instead of calendar time.
+    durationMs: duration,
     evidenceRefs: [evidenceRef],
     reason,
   };
@@ -351,21 +360,24 @@ export function truncateFailureTrace(rawOutput, { headLines = 25, tailLines = 75
 }
 
 /**
- * Formats a check result into concise HR-1 D2 CLI output.
+ * Formats a check result into one concise HR-1 D2 CLI line. The command's full output
+ * already lands in the raw evidence file, so the screen stays readable on a long run.
  */
 export function formatCheckOutput(resultEntry) {
-  const { checkId, durationMs = 0, receiptPath, checkResult, truncatedOutput, error } = resultEntry;
-  if (checkResult?.result === 'passed') {
-    return {
-      isError: false,
-      text: `PASS ${checkId} (${durationMs}ms) -> ${receiptPath}`,
-    };
+  const { checkId, durationMs = 0, receiptPath, checkResult, error, reused } = resultEntry;
+  const target = checkResult?.evidenceRefs?.[0]?.path || receiptPath || error || 'no-receipt';
+  const result = checkResult?.result || 'error';
+  const note = reused ? ', reused' : '';
+  if (result === 'passed') {
+    return { isError: false, text: `PASS ${checkId} (${durationMs}ms${note}) -> ${target}` };
   }
-  const header = `FAIL ${checkId} (${durationMs}ms, exit=${checkResult?.exitCode ?? 'null'}) -> ${receiptPath || error || 'no-receipt'}`;
-  const detail = truncatedOutput || checkResult?.reason || error || '';
+  if (result === 'skipped') {
+    return { isError: false, text: `SKIP ${checkId} (not run${note}) -> ${target}` };
+  }
+  const reason = checkResult?.reason || error || '';
   return {
     isError: true,
-    text: detail ? `${header}\n${detail}` : header,
+    text: `FAIL ${checkId} (${durationMs}ms${note}, exit=${checkResult?.exitCode ?? 'null'}) -> ${target}${reason ? ` [${reason}]` : ''}`,
   };
 }
 
@@ -378,18 +390,6 @@ function normalizeCheckExecutable(executable) {
   }
   const isWindowsCmd = process.platform === 'win32' && (exec.endsWith('.cmd') || exec.endsWith('.bat'));
   return { executable: exec, isWindowsCmd };
-}
-
-function computeSliceDigests(root, batchSnapshot, scopePaths, envKeys, pendingCreationPaths) {
-  const checkScopes = [...new Set([...(scopePaths || []), ...(pendingCreationPaths || [])])].sort();
-  const inside = (file) => checkScopes.some((sp) => sp === '.' || file === sp || file.startsWith(`${sp}/`));
-  const sliceFiles = (batchSnapshot.files || []).filter((f) => inside(f.path));
-  const envSet = new Set(envKeys || []);
-  const sliceEnv = (batchSnapshot.environment || []).filter((e) => envSet.has(e.key));
-  return {
-    scopeDigest: sourceDigest(root, checkScopes, sliceFiles),
-    environmentDigest: digest(sliceEnv),
-  };
 }
 
 function computeDiffHash(root, afterSnapshot) {
@@ -407,10 +407,14 @@ function computeDiffHash(root, afterSnapshot) {
   return sha256(Buffer.from(`${afterSnapshot.scopeDigest}\n${diffText}`));
 }
 
-function computeErrorSignature(results, antiGaming) {
+function computeErrorSignature(results, antiGaming, requiredIds = null) {
   const parts = [];
   for (const r of results) {
-    if (r.checkResult?.result !== 'passed') {
+    // Advisory (required: false) checks never gate the phase, so their output must not
+    // shape the retry signature: a timestamp-varying advisory failure would otherwise
+    // look like a fresh error every attempt and stop the brakes from ever tripping.
+    if (requiredIds && !requiredIds.has(r.checkId)) continue;
+    if (r.checkResult?.result !== 'passed' && r.checkResult?.result !== 'skipped') {
       const normTrace = String(r.truncatedOutput || r.checkResult?.reason || r.error || '')
         .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g, '<TS>')
         .replace(/\b\d+(?:\.\d+)?\s*(?:ms|s)\b/g, '<DUR>')
@@ -422,6 +426,69 @@ function computeErrorSignature(results, antiGaming) {
     parts.push(`anti-gaming:${(antiGaming.violations || []).map((v) => v.code).join(',')}`);
   }
   return sha256(Buffer.from(parts.join('\n'))).slice(0, 16);
+}
+
+/**
+ * Reads the recorded receipt for one check, or null when it has never been written.
+ */
+function readCheckReceipt(root, suite, phaseId, checkId) {
+  const receiptFull = resolveRepoPath(root, `${suite}/output/checks/${phaseId}-${checkId}.json`, { mustExist: false });
+  if (!fs.existsSync(receiptFull)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(receiptFull, 'utf8'));
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * Result entry for a check whose declared scope still digests to the same bytes as its
+ * last recorded pass, so the runner is not launched again. The verdict is carried forward
+ * unchanged and the entry is marked reused, so the CLI line says the evidence is the old
+ * one rather than implying a fresh run.
+ */
+function reusedCheckResult(root, suite, phase, check) {
+  const existing = readCheckReceipt(root, suite, phase.phaseId, check.id);
+  return {
+    checkId: check.id,
+    success: true,
+    durationMs: Number(existing.durationMs) || 0,
+    checkResult: existing,
+    receiptPath: `${suite}/output/checks/${phase.phaseId}-${check.id}.json`,
+    truncatedOutput: '',
+    error: null,
+    reused: true,
+  };
+}
+
+/**
+ * Ids of automated checks whose recorded pass is still exact, so their runners need not be
+ * launched again. Reuse needs all three of: the check declares the trees it consumes
+ * (`watches`, absent meaning it always runs), a real passing verdict is on disk, and the
+ * current slice over sourcePaths ∪ watches digests to the bytes recorded with that pass.
+ * A missing verdict always runs — reuse can never stand in for a first observation — and a
+ * failed verdict always re-runs, so a fix outside the declared scope cannot wedge the
+ * phase. Empty when reuse is disabled (options.skipUnchanged === false).
+ */
+function reusableCheckIds(root, suite, phase, automatedChecks, batchSnapshot, pendingPaths, options) {
+  const reuse = new Set();
+  if (options.skipUnchanged === false) return reuse;
+  for (const check of automatedChecks) {
+    if (!(check.watches || []).length) continue;
+    const existing = readCheckReceipt(root, suite, phase.phaseId, check.id);
+    if (!existing || existing.result !== 'passed' || !existing.sourceDigest || !existing.environmentDigest) continue;
+    const slice = computeSliceDigests(
+      root,
+      batchSnapshot,
+      checkDigestScopes(check),
+      check.environmentKeys,
+      pendingPaths
+    );
+    if (slice.scopeDigest === existing.sourceDigest && slice.environmentDigest === existing.environmentDigest) {
+      reuse.add(check.id);
+    }
+  }
+  return reuse;
 }
 
 function writeCheckReceiptAndLog(root, suite, phaseId, check, runInfo, beforeSlice, afterSlice) {
@@ -468,6 +535,8 @@ function writeCheckReceiptAndLog(root, suite, phaseId, check, runInfo, beforeSli
     sourceDigest: afterSlice.scopeDigest,
     environmentDigest: afterSlice.environmentDigest,
     exitCode,
+    // Real command run time, so a seal can sum active machine time instead of calendar time.
+    durationMs: duration,
     evidenceRefs: [evidenceRef],
     reason,
   };
@@ -557,7 +626,15 @@ function finalizeBatchVerification(root, normSuite, plan, phase, results, afterB
     'utf8'
   );
 
-  const checksPassed = results.every((r) => r.success && r.checkResult?.result === 'passed');
+  // Only required checks gate the phase. A skipped check is an engine decision that the
+  // scope it guards did not change; an advisory check (required: false) reports its
+  // outcome without blocking sign-off.
+  const requiredIds = new Set((phase.checks || []).filter((c) => c.required).map((c) => c.id));
+  const checksPassed = results.every((r) => {
+    const result = r.checkResult?.result;
+    if (result === 'passed' || result === 'skipped') return true;
+    return !requiredIds.has(r.checkId);
+  });
   const allPassed = checksPassed && antiGaming.ok;
 
   const brakesState = loadBrakesState(root, normSuite);
@@ -588,7 +665,7 @@ function finalizeBatchVerification(root, normSuite, plan, phase, results, afterB
   }
 
   const diffHash = computeDiffHash(root, afterBatch);
-  const errorSignature = computeErrorSignature(results, antiGaming);
+  const errorSignature = computeErrorSignature(results, antiGaming, requiredIds);
   const brakeRes = brakes.recordAttempt(phase.phaseId, {
     exitCode: 1,
     diffHash,
@@ -653,7 +730,7 @@ export async function verifyPhaseChecks(root, suite, phaseId, options = {}) {
   const unionScopes = [
     ...new Set([
       ...(phase.sourcePaths || []),
-      ...automatedChecks.flatMap((c) => c.sourcePaths || []),
+      ...automatedChecks.flatMap((c) => checkDigestScopes(c)),
     ]),
   ].sort();
   const unionEnvKeys = [...new Set(automatedChecks.flatMap((c) => c.environmentKeys || []))].sort();
@@ -662,6 +739,8 @@ export async function verifyPhaseChecks(root, suite, phaseId, options = {}) {
   const beforeBatch = snapshot(root, unionScopes, unionEnvKeys, options.environment || {}, {
     pendingCreationPaths: pendingPaths,
   });
+
+  const reuseSet = reusableCheckIds(root, normSuite, phase, automatedChecks, beforeBatch, pendingPaths, options);
 
   const maxConcurrency =
     options.sequential || phase.parallelChecks === false
@@ -676,15 +755,16 @@ export async function verifyPhaseChecks(root, suite, phaseId, options = {}) {
       const idx = cursor++;
       if (idx >= automatedChecks.length) return;
       const check = automatedChecks[idx];
+      if (reuseSet.has(check.id)) continue;
       if (!check.runner) {
         runInfos[idx] = { missingRunner: true, check };
       } else {
-        runInfos[idx] = await spawnCheckAsync(root, check, process.env);
+        runInfos[idx] = await spawnCheckAsync(root, check, RUNNER_ENV);
       }
     }
   }
 
-  const workerCount = Math.min(maxConcurrency, Math.max(1, automatedChecks.length));
+  const workerCount = Math.min(maxConcurrency, Math.max(1, automatedChecks.length - reuseSet.size));
   await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
   const afterBatch = snapshot(root, unionScopes, unionEnvKeys, options.environment || {}, {
@@ -692,6 +772,9 @@ export async function verifyPhaseChecks(root, suite, phaseId, options = {}) {
   });
 
   const results = automatedChecks.map((check, idx) => {
+    if (reuseSet.has(check.id)) {
+      return reusedCheckResult(root, normSuite, phase, check);
+    }
     const info = runInfos[idx];
     if (info?.missingRunner) {
       return {
@@ -704,8 +787,8 @@ export async function verifyPhaseChecks(root, suite, phaseId, options = {}) {
         error: `Check ${check.id} has no runner configuration`,
       };
     }
-    const beforeSlice = computeSliceDigests(root, beforeBatch, check.sourcePaths, check.environmentKeys, pendingPaths);
-    const afterSlice = computeSliceDigests(root, afterBatch, check.sourcePaths, check.environmentKeys, pendingPaths);
+    const beforeSlice = computeSliceDigests(root, beforeBatch, checkDigestScopes(check), check.environmentKeys, pendingPaths);
+    const afterSlice = computeSliceDigests(root, afterBatch, checkDigestScopes(check), check.environmentKeys, pendingPaths);
     return writeCheckReceiptAndLog(root, normSuite, phase.phaseId, check, info, beforeSlice, afterSlice);
   });
 
@@ -732,7 +815,7 @@ export function verifyPhaseChecksSync(root, suite, phaseId, options = {}) {
   const unionScopes = [
     ...new Set([
       ...(phase.sourcePaths || []),
-      ...automatedChecks.flatMap((c) => c.sourcePaths || []),
+      ...automatedChecks.flatMap((c) => checkDigestScopes(c)),
     ]),
   ].sort();
   const unionEnvKeys = [...new Set(automatedChecks.flatMap((c) => c.environmentKeys || []))].sort();
@@ -742,7 +825,10 @@ export function verifyPhaseChecksSync(root, suite, phaseId, options = {}) {
     pendingCreationPaths: pendingPaths,
   });
 
+  const reuseSet = reusableCheckIds(root, normSuite, phase, automatedChecks, beforeBatch, pendingPaths, options);
+
   const runInfos = automatedChecks.map((check) => {
+    if (reuseSet.has(check.id)) return null;
     if (!check.runner) return { missingRunner: true, check };
     const { executable, isWindowsCmd } = normalizeCheckExecutable(check.runner.executable);
     const cwd = resolveRepoPath(root, check.runner.cwd || '.');
@@ -755,6 +841,7 @@ export function verifyPhaseChecksSync(root, suite, phaseId, options = {}) {
     try {
       const res = spawnSync(executable, args, {
         cwd,
+        env: RUNNER_ENV,
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
         maxBuffer: 10 * 1024 * 1024,
@@ -775,6 +862,9 @@ export function verifyPhaseChecksSync(root, suite, phaseId, options = {}) {
   });
 
   const results = automatedChecks.map((check, idx) => {
+    if (reuseSet.has(check.id)) {
+      return reusedCheckResult(root, normSuite, phase, check);
+    }
     const info = runInfos[idx];
     if (info?.missingRunner) {
       return {
@@ -787,8 +877,8 @@ export function verifyPhaseChecksSync(root, suite, phaseId, options = {}) {
         error: `Check ${check.id} has no runner configuration`,
       };
     }
-    const beforeSlice = computeSliceDigests(root, beforeBatch, check.sourcePaths, check.environmentKeys, pendingPaths);
-    const afterSlice = computeSliceDigests(root, afterBatch, check.sourcePaths, check.environmentKeys, pendingPaths);
+    const beforeSlice = computeSliceDigests(root, beforeBatch, checkDigestScopes(check), check.environmentKeys, pendingPaths);
+    const afterSlice = computeSliceDigests(root, afterBatch, checkDigestScopes(check), check.environmentKeys, pendingPaths);
     return writeCheckReceiptAndLog(root, normSuite, phase.phaseId, check, info, beforeSlice, afterSlice);
   });
 
@@ -1304,12 +1394,17 @@ function resolveContractCriteriaAndTests(root, plan, phase) {
 }
 
 function detectFailedChecksForPhase(root, suite, phase, phaseHandoff) {
+  // Advisory checks (required: false) report without gating, so a failing advisory check
+  // must not push the next run into remediate mode.
+  const requiredIds = new Set((phase.checks || []).filter((c) => c.required).map((c) => c.id));
   const failed = new Set();
   for (const c of phaseHandoff?.checks || []) {
+    if (!requiredIds.has(c.checkId)) continue;
     if (c.result === 'failed' || c.result === 'blocked') failed.add(c.checkId);
   }
   const checksDir = resolveRepoPath(root, `${suite}/output/checks`, { mustExist: false });
   for (const c of phase.checks || []) {
+    if (!requiredIds.has(c.id)) continue;
     const rPath = path.join(checksDir, `${phase.phaseId}-${c.id}.json`);
     if (fs.existsSync(rPath)) {
       try {
@@ -1629,15 +1724,27 @@ function appendRollingProgress(root, suite, suiteId, phase, handoff, nextPhaseId
 /** Matches workspace-root state artifacts (`.agent-preflight-receipt.json`, `.foo.jsonl`). */
 const ROOT_STATE_LITERAL = /["'`](\.[A-Za-z0-9][A-Za-z0-9._-]*\.(?:json|jsonl|log|txt))["'`]/g;
 
+/** A line that actually touches the filesystem, as opposed to asserting or naming a path. */
+const FS_CALL = /\b(?:writeFileSync|appendFileSync|readFileSync|existsSync|rmSync|unlinkSync|mkdirSync|createWriteStream|openSync|writeFile|readFile)\s*\(/;
+
 /**
- * Root-level state files referenced by two or more test files. Vitest forks a process per
- * file, so callers sharing one workspace-root artifact race each other and the survivor
- * decides the verdict — a flake in the seal precondition that only shows under load.
+ * Root-level state files a test touches without going through `path.join(<root>, …)`.
+ *
+ * Vitest forks a process per test file, so two callers hitting one workspace-root artifact
+ * race each other and the survivor decides the verdict — a flake in the seal precondition
+ * that only shows under load. A single caller writing to the live repo root is the same
+ * defect minus the race: it pollutes the tree under test.
+ *
+ * Every isolated test routes the write through `path.join(<root>, '<name>')` where `<root>`
+ * is a private temp directory. So the finding is a filesystem call that names the artifact
+ * and never joins a root — a bare relative write. Naming the artifact in a comment or an
+ * assertion is not a finding, which is why counting filename mentions flagged four
+ * correctly-isolated tests.
  */
 export function findSharedRootState(root) {
   const engineDir = path.join(root, '.shiftstone');
   if (!fs.existsSync(engineDir)) return [];
-  /** @type {Map<string, Set<string>>} */
+  /** @type {Map<string, string[]>} */
   const refs = new Map();
   const walk = (dir) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -1655,22 +1762,28 @@ export function findSharedRootState(root) {
         continue;
       }
       const rel = path.relative(root, full).replace(/\\/g, '/');
-      for (const match of text.matchAll(ROOT_STATE_LITERAL)) {
-        const set = refs.get(match[1]) || new Set();
-        set.add(rel);
-        refs.set(match[1], set);
+      if (!/(^|\/)(tests?|__tests__)\//.test(rel)) continue;
+
+      for (const raw of text.split('\n')) {
+        const line = raw.replace(/\/\/.*$/, '');
+        // Fixture strings are not calls. Strip string literals before asking whether the
+        // line touches the filesystem, but keep the raw line so the artifact name is found.
+        const code = line.replace(/(['"`])(?:\\.|(?!\1)[^\\])*\1/g, '""');
+        if (!FS_CALL.test(code)) continue;
+        if (code.includes('path.join(')) continue;
+        for (const match of line.matchAll(ROOT_STATE_LITERAL)) {
+          const hits = refs.get(match[1]) || [];
+          if (!hits.includes(rel)) hits.push(rel);
+          refs.set(match[1], hits);
+        }
       }
     }
   };
   walk(engineDir);
 
-  const isTestFile = (rel) => /(^|\/)(tests?|__tests__)\//.test(rel);
-  const out = [];
-  for (const [name, files] of refs) {
-    const testRefs = [...files].filter(isTestFile).sort();
-    if (testRefs.length >= 2) out.push({ path: name, refs: testRefs });
-  }
-  return out.sort((a, b) => a.path.localeCompare(b.path));
+  return [...refs.entries()]
+    .map(([name, files]) => ({ path: name, refs: files.sort() }))
+    .sort((a, b) => a.path.localeCompare(b.path));
 }
 
 /**
@@ -1744,9 +1857,9 @@ export function preflightSeal(root, suite, phaseId, options = {}) {
     warnings.push({
       code: 'ROOT_STATE_SHARED',
       message:
-        `${collision.path} is read/written by ${collision.refs.length} test files (${collision.refs.join(', ')}). ` +
-        'Forked workers sharing one workspace-root state file race each other.',
-      remediation: 'Make the state path injectable and pin a private path per caller.',
+        `${collision.path} is written outside a private temp directory by ${collision.refs.length} test file(s) (${collision.refs.join(', ')}). ` +
+        'Forked workers sharing one workspace-root state file race each other, and a write into the live tree pollutes it.',
+      remediation: 'Make the state path injectable and pin a private path per caller, or scope the write to a mkdtemp root.',
     });
   }
 
@@ -1784,6 +1897,45 @@ export function preflightSeal(root, suite, phaseId, options = {}) {
 }
 
 /**
+ * Active machine time for a phase, in ms: the sum of real command run times recorded
+ * in each check receipt. Calendar elapsed time is deliberately excluded — it counts
+ * breaks and pauses, which is what made the old clock useless for planning.
+ */
+export function phaseActiveMs(root, suite, phase) {
+  const normSuite = normalizeSuite(root, suite);
+  const checks = Array.isArray(phase?.checks) ? phase.checks : [];
+  let total = 0;
+  for (const check of checks) {
+    total += checkActiveMs(root, normSuite, phase.phaseId, check.id);
+  }
+  return total;
+}
+
+function checkActiveMs(root, suite, phaseId, checkId) {
+  const receiptFull = resolveRepoPath(root, `${suite}/output/checks/${phaseId}-${checkId}.json`, { mustExist: false });
+  let receipt = null;
+  try {
+    if (fs.existsSync(receiptFull)) receipt = JSON.parse(fs.readFileSync(receiptFull, 'utf8'));
+  } catch {
+    return 0;
+  }
+  const recorded = Number(receipt?.durationMs);
+  if (Number.isFinite(recorded) && recorded >= 0) return recorded;
+
+  // Receipts written before durationMs existed still carry the raw evidence file.
+  const rawRel = receipt?.evidenceRefs?.[0]?.path;
+  if (!rawRel) return 0;
+  const rawFull = resolveRepoPath(root, rawRel, { mustExist: false });
+  try {
+    if (!fs.existsSync(rawFull)) return 0;
+    const match = /Duration:\s*(\d+)ms/.exec(fs.readFileSync(rawFull, 'utf8'));
+    return match ? Number(match[1]) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
  * Atomic seal verb: synthesizes facts in memory, enforces acceptance gate via closePhase(),
  * writes <=400 tok <phaseId>-summary.md, rolls <=80 line progress.md, refreshes README, and logs CAC telemetry.
  */
@@ -1797,10 +1949,6 @@ export function sealPhase(root, suite, phaseId, options = {}) {
   if (!phase) {
     return { success: false, error: `Phase ${phaseId} not found in manifest`, exitCode: 1 };
   }
-
-  const { handoffs } = loadHandoffs(root, plan);
-  const priorHandoff = handoffs.get(phase.phaseId) || null;
-  const startedAtMs = priorHandoff?.recordedAt ? Date.parse(priorHandoff.recordedAt) : Date.now();
 
   let factsInput = options.facts;
   if (!factsInput) {
@@ -1846,7 +1994,9 @@ export function sealPhase(root, suite, phaseId, options = {}) {
   }
 
   const tier = plan.tier ?? plan.manifest.tier ?? (ordered.length > 1 ? 2 : 1);
-  const wallClockMs = options.wallClockMs ?? Math.max(0, Date.now() - (Number.isFinite(startedAtMs) ? startedAtMs : Date.now()));
+  // Active machine time only: sum of real command run times. Calendar elapsed counts the
+  // operator's breaks and pauses, which is not what "how long does this phase take" means.
+  const activeMs = options.wallClockMs ?? phaseActiveMs(root, normSuite, phase);
   const telemetryRes = recordPlanRunTelemetry(
     {
       suiteId: plan.manifest.suiteId,
@@ -1854,7 +2004,9 @@ export function sealPhase(root, suite, phaseId, options = {}) {
       tier,
       riskTier: policy.riskTier,
       accepted_changes: 1,
-      wall_clock_ms: wallClockMs,
+      durationMs: activeMs,
+      // Legacy field name; carries active machine time so every consumer reports one clock.
+      wall_clock_ms: activeMs,
       turns: closeRes.handoff.attempt || 1,
       totalTokens: options.totalTokens,
       costUsd: options.costUsd,

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { validateSchema, resolveRepoPath } from './plan-schema.js';
 import {
   snapshot,
+  computeSliceDigests,
   definitionHash,
   readEvidence,
   digest,
@@ -28,12 +29,20 @@ export const POLICY_PATHS = [
 export const policyInputs = (root) =>
   POLICY_PATHS.filter((file) => fs.existsSync(resolveRepoPath(root, file, { mustExist: false })));
 
+/**
+ * Digest scopes for one check: the tree it certifies (sourcePaths) plus the trees it
+ * consumes (watches). A recorded result — passed or skipped — is fresh only while
+ * neither of those has moved.
+ */
+export const checkDigestScopes = (check) =>
+  [...new Set([...(check.sourcePaths || []), ...(check.watches || [])])].sort();
+
 export const phaseScopes = (phase) =>
   [
     ...new Set([
       ...phase.sourcePaths,
       ...(phase.newSourcePaths || []),
-      ...phase.checks.flatMap((check) => check.sourcePaths || []),
+      ...phase.checks.flatMap((check) => checkDigestScopes(check)),
     ]),
   ].sort();
 
@@ -78,6 +87,8 @@ export function effectiveReviewPolicy(phase) {
 export function projectionAxes(input) {
   const attempted = input.checks.some((check) => !['missing', 'not-run'].includes(check.result));
   const required = input.checks.filter((check) => check.required);
+  // Only a real pass counts as a met gate, matching isClosedPhase, so a carried-forward or
+  // hand-written 'skipped' result reads pending rather than manufacturing a green axis.
   const verification = !attempted
     ? 'not-run'
     : required.some((check) => check.result === 'failed')
@@ -557,13 +568,18 @@ export function projectPhase(root, plan, phase, handoff, options = {}) {
       continue;
     }
     let valid = verifyRefs(result.evidenceRefs);
-    const current = snapshot(root, check.sourcePaths || [], check.environmentKeys || [], options.environment || {}, {
-      previousFiles,
-      pendingCreationPaths: phase.newSourcePaths || [],
-    });
+    // Slicing the phase snapshot is digest-equal to a per-check capture: same inventory
+    // filtered to the check's scopes, re-digested the same way.
+    const current = computeSliceDigests(
+      root,
+      phaseSnapshot,
+      checkDigestScopes(check),
+      check.environmentKeys || [],
+      phase.newSourcePaths || []
+    );
     let checkSourceFresh = result.sourceDigest === current.scopeDigest;
     if (!checkSourceFresh && downstreamSuperseded && isClosedPhase) {
-      const checkScopes = check.sourcePaths || [];
+      const checkScopes = checkDigestScopes(check);
       const inCheckScope = (f) =>
         checkScopes.some((scope) => scope === '.' || scope === f || f.startsWith(`${scope}/`));
       const exitMap = new Map(
@@ -619,7 +635,12 @@ export function projectPhase(root, plan, phase, handoff, options = {}) {
     if (check.required && result.result !== 'passed') {
       note('CHECK_FAILED', `Required check '${check.id}' has status '${result.result}' (expected 'passed')`);
     }
-    checks.push({ id: check.id, required: check.required, result: result.result, fresh: fresh && valid });
+    checks.push({
+      id: check.id,
+      required: check.required,
+      result: result.result,
+      fresh: fresh && valid,
+    });
   }
 
   const issues = [...(handoff.issues || []), ...(options.issues || [])];

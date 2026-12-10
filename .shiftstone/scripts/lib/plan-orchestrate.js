@@ -72,7 +72,7 @@ import { verifyCheck, verifyPhaseChecks, verifyPhaseChecksSync } from './plan-ex
  * @param {string} root
  * @param {string} suite
  * @param {{ phases?: Array<{ phaseId: string, checks?: any[], parallelChecks?: boolean }> }} manifest
- * @param {{ parallel?: boolean }} [options]
+ * @param {{ parallel?: boolean, skipUnchanged?: boolean }} [options]
  * @returns {(phaseId: string) => Promise<PhaseDispatchResult>}
  */
 export function createVerificationDispatcher(root, suite, manifest, options = {}) {
@@ -88,9 +88,10 @@ export function createVerificationDispatcher(root, suite, manifest, options = {}
     }
 
     const useParallel = options.parallel === true && phase.parallelChecks !== false;
+    const verifyOptions = { skipUnchanged: options.skipUnchanged };
     const batch = useParallel
-      ? await verifyPhaseChecks(root, normSuite, phaseId, {})
-      : verifyPhaseChecksSync(root, normSuite, phaseId, {});
+      ? await verifyPhaseChecks(root, normSuite, phaseId, verifyOptions)
+      : verifyPhaseChecksSync(root, normSuite, phaseId, verifyOptions);
 
     if (batch?.error) {
       return { phaseId, exitCode: 2, status: 'blocked', error: `Phase ${phaseId} verification failed: ${batch.error}` };
@@ -338,7 +339,7 @@ export async function runOrchestrate(root, suite, options = {}) {
         suite,
         manifest: effectiveManifest,
         dispatcher: options.dispatcher,
-        dispatcherOptions: { parallel: options.parallelCheckers === true },
+        dispatcherOptions: { parallel: options.parallelCheckers === true, skipUnchanged: options.skipUnchanged },
         maxRetries: options.maxRetries ?? 3,
       });
 

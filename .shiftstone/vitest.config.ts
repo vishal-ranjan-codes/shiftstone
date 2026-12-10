@@ -1,5 +1,13 @@
 import { defineConfig } from 'vitest/config';
 
+// Subprocess-heavy suites measured in minutes. Excluded from the default dev run;
+// plan verification runners and CI set SIGNOFF=1 so gate evidence stays complete.
+export const SLOW_TEST_PATHS = [
+  'tests/init/archetype-e2e.test.ts',
+  'tests/init/seed-governance.test.ts',
+  'tests/harness/e2e-cli.test.ts',
+];
+
 export default defineConfig({
   test: {
     include: [
@@ -16,6 +24,7 @@ export default defineConfig({
       '**/dist/**',
       '**/.{idea,git,cache,output,temp}/**',
       'harness/evals/holdouts/**',
+      ...(process.env.SIGNOFF === '1' ? [] : SLOW_TEST_PATHS),
     ],
     // LOCK-A4: the default threads pool drops worker RPC calls on Windows under
     // load, surfacing as `[vitest-worker] Timeout calling "onTaskUpdate"` after

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { resolveRepoPath } from './plan-schema.js';
+import { repoPath, resolveRepoPath } from './plan-schema.js';
 
 export const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 export const digest = (value) => sha256(Buffer.from(JSON.stringify(value)));
@@ -24,6 +24,8 @@ const excluded = new Set([
   'output',
   'outputs',
   'handoffs',
+  // Loop run artifacts: per-run baseline snapshots of the whole tree (~28k files per repo).
+  '.loops',
   '.aws',
   '.codex',
   'secrets',
@@ -194,6 +196,7 @@ export function environmentState(keys = [], values = {}) {
  * @property {string} path                Repo-relative POSIX path.
  * @property {boolean} tracked            True when the path is in the git index, or deleted with provenance.
  * @property {?string} worktreeSha256     Digest of the masked worktree bytes; null when the file is absent.
+ *                                         For a symlink/junction entry, digest of its normalized target identity instead.
  * @property {?string} indexBlob          Git index blob OID; null when the path is untracked.
  */
 
@@ -215,6 +218,23 @@ export function environmentState(keys = [], values = {}) {
  * @property {SourceFileEntry[]} files    Inventory of scoped files, sorted by path.
  * @property {EnvironmentEntry[]} environment Allowlisted environment observations.
  */
+
+/**
+ * Identity of a symlink/junction entry: its target as a root-relative POSIX path when the target
+ * lives inside the repository (stable across machines), the raw spelling otherwise. Hashed in
+ * place of following the link — the link's bytes belong to the real in-tree path — while still
+ * moving the digest when the link is re-pointed.
+ * @param {string} root
+ * @param {string} full
+ * @returns {string}
+ */
+function linkTargetIdentity(root, full) {
+  const raw = fs.readlinkSync(full);
+  const resolved = path.resolve(path.dirname(full), raw);
+  const rel = path.relative(root, resolved);
+  if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) return rel.split(path.sep).join('/');
+  return raw.split(path.sep).join('/');
+}
 
 /**
  * Captures source snapshot over declared scope paths.
@@ -257,10 +277,26 @@ export function captureSourceSnapshot(
     return explicit || isPendingPath(file) || !file.split('/').some((part) => generated.has(part.toLowerCase()));
   }
 
+  const linkPrefixes = new Set();
+
+  // Internal names come from readdir dirents, git output, or prior snapshots — canonical by
+  // construction — so they skip resolveRepoPath's per-file realpath and case-check walks.
+  // Explicit caller-supplied scopes keep the full guard below.
+  const realRoot = fs.realpathSync(root);
+  const internalFull = (file) => path.resolve(realRoot, repoPath(file));
+
   function expand(file, explicit = false) {
     if (!permitted(file, explicit)) return;
-    const full = resolveRepoPath(root, file);
-    const stat = fs.lstatSync(full, { throwIfNoEntry: false });
+    // A plain lstat comes first: a link can never survive resolveRepoPath's canonical spelling
+    // check, and links are inventoried as leaves (target identity), never followed.
+    const stat = fs.lstatSync(path.resolve(root, file), { throwIfNoEntry: false });
+    if (stat?.isSymbolicLink()) {
+      if (explicit) throw new Error(`Source inventory does not follow symlinks/junctions: ${file}`);
+      names.add(file);
+      linkPrefixes.add(file);
+      return;
+    }
+    const full = explicit ? resolveRepoPath(root, file) : internalFull(file);
     if (!stat) {
       const known = [
         ...index.keys(),
@@ -274,7 +310,6 @@ export function captureSourceSnapshot(
       if (known.includes(file)) names.add(file);
       return;
     }
-    if (stat.isSymbolicLink()) throw new Error(`Source inventory does not follow symlinks/junctions: ${file}`);
     if (stat.isFile()) {
       names.add(file);
       return;
@@ -291,6 +326,9 @@ export function captureSourceSnapshot(
     ...dirty.filter((x) => x.state === 'deleted').map((x) => x.path),
     ...previousFiles.map((x) => x.path),
   ]) {
+    // Paths reached through a link are covered at their real in-tree path; the link itself is
+    // already inventoried as a leaf entry.
+    if ([...linkPrefixes].some((prefix) => file.startsWith(`${prefix}/`))) continue;
     if (inside(file) && permitted(file, scopes.includes(file))) names.add(file);
   }
   if (names.size > maxFiles) {
@@ -299,9 +337,20 @@ export function captureSourceSnapshot(
 
   let totalBytes = 0;
   const files = [...names].sort().map((file) => {
-    const full = resolveRepoPath(root, file);
-    const stat = fs.lstatSync(full, { throwIfNoEntry: false });
-    if (stat?.isSymbolicLink() || (stat && !stat.isFile())) {
+    const tracked = index.has(file) || dirty.some((item) => item.path === file && item.state === 'deleted');
+    const indexBlob = index.get(file) || null;
+    const raw = path.resolve(root, file);
+    const stat = fs.lstatSync(raw, { throwIfNoEntry: false });
+    if (stat?.isSymbolicLink()) {
+      return {
+        path: file,
+        tracked,
+        worktreeSha256: sha256(Buffer.from(linkTargetIdentity(root, raw))),
+        indexBlob,
+      };
+    }
+    const full = internalFull(file);
+    if (stat && !stat.isFile()) {
       throw new Error(`Expected scoped regular file: ${file}`);
     }
     totalBytes += stat?.size || 0;
@@ -310,9 +359,9 @@ export function captureSourceSnapshot(
     }
     return {
       path: file,
-      tracked: index.has(file) || dirty.some((item) => item.path === file && item.state === 'deleted'),
+      tracked,
       worktreeSha256: stat ? sha256(maskStatus(fs.readFileSync(full), file)) : null,
-      indexBlob: index.get(file) || null,
+      indexBlob,
     };
   });
 
@@ -330,6 +379,30 @@ export function captureSourceSnapshot(
 
 export const snapshot = (root, scopePaths, keys = [], values = {}, options = {}) =>
   captureSourceSnapshot(root, scopePaths, { keys, values, ...options });
+
+/**
+ * Per-check slice of a shared batch snapshot. Digest-equal to capturing the check's own
+ * scopes directly: the same inventory filtered to the scope, re-digested the same way.
+ * @param {string} root
+ * @param {SourceSnapshot} batchSnapshot
+ * @param {string[]} scopePaths
+ * @param {string[]} [envKeys]
+ * @param {string[]} [pendingCreationPaths]
+ * @returns {{ scopeDigest: string, environmentDigest: string, files: SourceFileEntry[], environment: EnvironmentEntry[] }}
+ */
+export function computeSliceDigests(root, batchSnapshot, scopePaths, envKeys, pendingCreationPaths) {
+  const checkScopes = [...new Set([...(scopePaths || []), ...(pendingCreationPaths || [])])].sort();
+  const inside = (file) => checkScopes.some((sp) => sp === '.' || file === sp || file.startsWith(`${sp}/`));
+  const files = (batchSnapshot.files || []).filter((f) => inside(f.path));
+  const envSet = new Set(envKeys || []);
+  const environment = (batchSnapshot.environment || []).filter((e) => envSet.has(e.key));
+  return {
+    scopeDigest: sourceDigest(root, checkScopes, files),
+    environmentDigest: digest(environment),
+    files,
+    environment,
+  };
+}
 
 export function definitionHash(root, suite, phase, units, policyPaths = []) {
   const activeUnits = units.filter((unit) => phase.unitIds.includes(unit.record.unitId));

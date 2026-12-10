@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { runCli } from '../../scripts/plan.js';
 import { validateTelemetryLog } from '../../scripts/record-telemetry.js';
+import { phaseActiveMs } from '../../scripts/lib/plan-execution.js';
 
 const tempDirs: string[] = [];
 
@@ -66,6 +67,10 @@ function readRunRows(root: string): any[] {
     .split('\n')
     .filter(Boolean)
     .map((line) => JSON.parse(line));
+}
+
+function writeReceipt(root: string, suite: string, phaseId: string, checkId: string, body: object): void {
+  writeRel(root, `${suite}/output/checks/${phaseId}-${checkId}.json`, JSON.stringify(body, null, 2) + '\n');
 }
 
 afterEach(() => {
@@ -142,5 +147,71 @@ describe('Unit 4 — seal/next CAC telemetry flags (G2)', () => {
       expect(row).not.toHaveProperty('cache_read_tokens');
     }
     expect(validateTelemetryLog(path.join(root, '.shiftstone', 'observability', 'runs', 'plan-runs.jsonl')).ok).toBe(true);
+  });
+});
+
+describe('phaseActiveMs — the clock counts command run time, not elapsed time', () => {
+  const SUITE = 'docs/plans/active-time-suite';
+
+  function receiptRoot(): string {
+    const root = makeTempDir('shiftstone-active-');
+    writeRel(root, `${SUITE}/plan-manifest.json`, '{}\n');
+    return root;
+  }
+
+  function phase(checkIds: string[]) {
+    return { phaseId: 'P1', checks: checkIds.map((id) => ({ id })) } as any;
+  }
+
+  it('TS-U20-01 (L1): sums the recorded durationMs of each check receipt', () => {
+    const root = receiptRoot();
+    writeReceipt(root, SUITE, 'P1', 'alpha', { checkId: 'alpha', durationMs: 1200 });
+    writeReceipt(root, SUITE, 'P1', 'beta', { checkId: 'beta', durationMs: 800 });
+
+    expect(phaseActiveMs(root, SUITE, phase(['alpha', 'beta']))).toBe(2000);
+  });
+
+  it('TS-U20-02 (L1): falls back to the raw evidence Duration line for receipts written before durationMs existed', () => {
+    const root = receiptRoot();
+    writeRel(root, `${SUITE}/output/checks/legacy-1.txt`, '=== Check: legacy ===\nExit Code: 0\nDuration: 3456ms\n');
+    writeReceipt(root, SUITE, 'P1', 'legacy', {
+      checkId: 'legacy',
+      evidenceRefs: [{ path: `${SUITE}/output/checks/legacy-1.txt` }],
+    });
+
+    expect(phaseActiveMs(root, SUITE, phase(['legacy']))).toBe(3456);
+  });
+
+  it('TS-U20-03 (L1): reports 0 for a phase with no checks rather than a calendar number', () => {
+    const root = receiptRoot();
+    expect(phaseActiveMs(root, SUITE, phase([]))).toBe(0);
+  });
+
+  it('TS-U20-04 (L1): a check with no receipt yet contributes 0 instead of guessing', () => {
+    const root = receiptRoot();
+    writeReceipt(root, SUITE, 'P1', 'alpha', { checkId: 'alpha', durationMs: 500 });
+
+    // 'ghost' has never run: no receipt, no evidence. Only alpha's real run time counts.
+    expect(phaseActiveMs(root, SUITE, phase(['alpha', 'ghost']))).toBe(500);
+  });
+
+  it('TS-U20-05 (L1): seal records the receipt sum exactly, not a Date.now() delta', () => {
+    const root = createTier2Root('shiftstone-active-seal-');
+    const suite = 'docs/plans/telemetry-suite';
+
+    expect(runCli(['node', 'plan.js', 'seal', suite, '--phase', 'P1'], root)).toBe(0);
+
+    const checksDir = path.join(root, suite, 'output', 'checks');
+    const receiptSum = fs
+      .readdirSync(checksDir)
+      .filter((f) => f.startsWith('P1-') && f.endsWith('.json'))
+      .map((f) => JSON.parse(fs.readFileSync(path.join(checksDir, f), 'utf8')).durationMs || 0)
+      .reduce((a, b) => a + b, 0);
+
+    const row = readRunRows(root).at(-1);
+    expect(row.phaseId).toBe('P1');
+    // If this ever drifts, the clock has gone back to measuring calendar time.
+    expect(row.durationMs).toBe(receiptSum);
+    expect(row.wall_clock_ms).toBe(receiptSum);
   });
 });

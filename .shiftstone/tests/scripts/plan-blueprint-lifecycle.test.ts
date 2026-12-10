@@ -364,7 +364,7 @@ describe('Unit U6 — Async Parallel plan.js verify With Single Batch Snapshot &
     }
   });
 
-  it('TS-U6-02 (L1): passing check emits 1 concise line (0 raw stdout) while 300-line failing check truncates to 25 head + 75 tail lines', async () => {
+  it('TS-U6-02 (L1): each check emits 1 concise screen line (0 raw output) while the full 300-line failure lands in the raw evidence file', async () => {
     const root = makeTempDir('bp-u6-02-');
     const suite = makeTier2Suite(root, {
       phases: [
@@ -409,14 +409,27 @@ describe('Unit U6 — Async Parallel plan.js verify With Single Batch Snapshot &
     expect(stdoutText).not.toContain('PASS_NOISE_');
     expect(stdoutText.split('\n').filter((l) => l.includes('pass-noisy'))).toHaveLength(1);
 
-    const combinedFailure = `${stdoutText}\n${stderrText}`;
-    const errLines = combinedFailure.split(/\r?\n/).filter((l) => l.startsWith('ERR_LINE_'));
-    expect(errLines).toHaveLength(100);
-    expect(errLines[0]).toBe('ERR_LINE_1');
-    expect(errLines[24]).toBe('ERR_LINE_25');
-    expect(errLines[25]).toBe('ERR_LINE_226');
-    expect(errLines[99]).toBe('ERR_LINE_300');
-    expect(estimateTokens(errLines.join('\n'))).toBeLessThanOrEqual(1200);
+    // The failing check's heavy output must not reach the screen: exactly one line, and
+    // none of its raw stderr.
+    const screenLines = `${stdoutText}\n${stderrText}`.split(/\r?\n/);
+    expect(screenLines.some((l) => l.startsWith('ERR_LINE_'))).toBe(false);
+    const failLines = screenLines.filter((l) => l.includes('fail-noisy'));
+    expect(failLines).toHaveLength(1);
+    expect(failLines[0]).toContain('FAIL fail-noisy');
+    expect(failLines[0]).toContain('Verification failed with exit code 1');
+
+    // The heavy output is preserved in full in the raw evidence file the line points at.
+    const failReceipt = JSON.parse(
+      fs.readFileSync(path.join(root, `${suite}/output/checks/P1-fail-noisy.json`), 'utf8'),
+    );
+    expect(failLines[0]).toContain(failReceipt.evidenceRefs[0].path);
+    const rawLines = fs
+      .readFileSync(path.join(root, failReceipt.evidenceRefs[0].path), 'utf8')
+      .split(/\r?\n/)
+      .filter((l) => l.startsWith('ERR_LINE_'));
+    expect(rawLines).toHaveLength(300);
+    expect(rawLines[0]).toBe('ERR_LINE_1');
+    expect(rawLines[299]).toBe('ERR_LINE_300');
   });
 });
 

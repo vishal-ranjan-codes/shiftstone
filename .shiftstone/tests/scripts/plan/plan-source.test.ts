@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   captureSourceSnapshot,
+  computeSliceDigests,
   environmentState,
   maskStatus,
   preservationInventory,
@@ -253,6 +254,72 @@ Human written scope.
         'src/index.ts',
         'src/new-file.ts',
       ]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('TS-U6-04 (L2): slicing a shared capture equals a direct per-check capture', () => {
+    const { root, cleanup } = makeSandbox();
+    try {
+      write(root, 'alpha/a.txt', 'a');
+      write(root, 'shared/m.txt', 'm');
+      write(root, 'beta/b.txt', 'b');
+      write(root, 'pending/new.txt', 'new');
+
+      const unionScopes = ['alpha', 'beta', 'shared'];
+      const pending = ['pending/new.txt'];
+      const batch = captureSourceSnapshot(root, unionScopes, {
+        keys: ['node-version', 'pnpm-version'],
+        pendingCreationPaths: pending,
+      });
+
+      for (const checkScopes of [['alpha', 'shared'], ['beta'], ['shared', 'beta']]) {
+        const slice = computeSliceDigests(root, batch, checkScopes, ['pnpm-version'], pending);
+        const direct = captureSourceSnapshot(root, checkScopes, {
+          keys: ['pnpm-version'],
+          pendingCreationPaths: pending,
+        });
+        expect(slice.scopeDigest).toBe(direct.scopeDigest);
+        expect(slice.environmentDigest).toBe(direct.environmentDigest);
+        expect(slice.files.map((f) => f.path)).toEqual(direct.files.map((f) => f.path));
+        expect(slice.environment).toEqual(direct.environment);
+      }
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe('Unit 21 — source inventory treats links as leaves (conditional-gate watch trees)', () => {
+  it('TS-U21-08 (L1): a symlink is inventoried by target identity, secret-named children are skipped', () => {
+    const { root, cleanup } = makeSandbox();
+    try {
+      write(root, 'real/tool.js', 'export const tool = 1;\n');
+      write(root, 'other/tool.js', 'export const tool = 2;\n');
+      write(root, 'lib/.env.example', 'TOKEN=placeholder\n');
+      write(root, 'lib/core.js', 'export const core = 1;\n');
+      const link = path.join(root, 'lib', 'alias');
+      fs.symlinkSync(path.join(root, 'real'), link, process.platform === 'win32' ? 'junction' : 'dir');
+
+      const base = captureSourceSnapshot(root, ['lib', 'real']);
+      expect(base.files.map((f) => f.path)).toEqual(['lib/alias', 'lib/core.js', 'real/tool.js']);
+      expect(base.files.find((f) => f.path === 'lib/alias')?.worktreeSha256).toBe(sha256(Buffer.from('real')));
+
+      // Content behind the link is covered at its real path.
+      write(root, 'real/tool.js', 'export const tool = 3;\n');
+      const behind = captureSourceSnapshot(root, ['lib', 'real']);
+      expect(behind.scopeDigest).not.toBe(base.scopeDigest);
+
+      // Re-pointing the link moves the digest even though no file bytes changed.
+      fs.unlinkSync(link);
+      fs.symlinkSync(path.join(root, 'other'), link, process.platform === 'win32' ? 'junction' : 'dir');
+      const repointed = captureSourceSnapshot(root, ['lib', 'real']);
+      expect(repointed.scopeDigest).not.toBe(behind.scopeDigest);
+      expect(repointed.files.find((f) => f.path === 'lib/alias')?.worktreeSha256).toBe(sha256(Buffer.from('other')));
+
+      // A link itself is never followed, not even as an explicit scope.
+      expect(() => captureSourceSnapshot(root, ['lib/alias'])).toThrow(/symlinks\/junctions/);
     } finally {
       cleanup();
     }
